@@ -32,7 +32,7 @@ pub struct GitMapApp {
     history_changed: bool,
     hovered_info: Option<String>,
     pub show_settings: bool,
-    settings_state: SettingsState,
+    pub settings_state: SettingsState,
     identity: Option<GitIdentity>,
     watcher: Option<RepoWatcher>,
     last_icon_rect: Option<tray_icon::Rect>,
@@ -136,6 +136,35 @@ impl GitMapApp {
 
     pub fn set_tray_icon(&mut self, tray: tray_icon::TrayIcon) {
         self.tray_icon = Some(tray);
+    }
+
+    /// Leave the settings panel, if open, and apply what changed in it.
+    /// Every way of closing settings must go through here.
+    fn close_settings(&mut self) {
+        if self.show_settings {
+            self.show_settings = false;
+            self.apply_settings();
+        }
+    }
+
+    /// Save the config and make watchers and stats match it.
+    fn apply_settings(&mut self) {
+        let _ = self.config.save();
+
+        // Watch added repos and stop watching removed ones
+        if let Some(ref mut w) = self.watcher {
+            w.sync(&self.config.tracked_repos);
+        }
+
+        // Rebuild discovery watcher with current roots
+        self.discovery_watcher = DiscoveryWatcher::new().ok();
+        if let Some(ref mut dw) = self.discovery_watcher {
+            for root in &self.config.auto_discover_roots {
+                let _ = dw.watch_root(root);
+            }
+        }
+
+        self.rescan_all();
     }
 
     /// Search watch directories and rescan every repo in the background.
@@ -554,6 +583,11 @@ impl eframe::App for GitMapApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.set_visuals(egui::Visuals::dark());
 
+        // A folder picker can finish after settings has already closed
+        if self.settings_state.apply_picked_folders(&mut self.config) && !self.show_settings {
+            self.apply_settings();
+        }
+
         // Poll file watcher for changed repos
         let changed_repos = self
             .watcher
@@ -684,7 +718,7 @@ impl eframe::App for GitMapApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     } else {
                         // Hide by moving off-screen
-                        self.show_settings = false;
+                        self.close_settings();
                         let _ = self.config.save();
                         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
                             egui::pos2(-10000.0, -10000.0),
@@ -714,7 +748,7 @@ impl eframe::App for GitMapApp {
                 && !self.file_picker_active.load(Ordering::Relaxed)
             {
                 self.visible = false;
-                self.show_settings = false;
+                self.close_settings();
                 self.focus_lost_at = None;
                 let _ = self.config.save();
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
@@ -737,30 +771,7 @@ impl eframe::App for GitMapApp {
 
             if self.show_settings {
                 if ui.button("\u{25C0} Back").clicked() {
-                    self.show_settings = false;
-                    let _ = self.config.save();
-
-                    // Re-detect identity
-                    self.identity = self
-                        .config
-                        .tracked_repos
-                        .first()
-                        .and_then(|p| scanner::detect_identity(p).ok());
-
-                    // Watch added repos and stop watching removed ones
-                    if let Some(ref mut w) = self.watcher {
-                        w.sync(&self.config.tracked_repos);
-                    }
-
-                    // Rebuild discovery watcher with current roots
-                    self.discovery_watcher = DiscoveryWatcher::new().ok();
-                    if let Some(ref mut dw) = self.discovery_watcher {
-                        for root in &self.config.auto_discover_roots {
-                            let _ = dw.watch_root(root);
-                        }
-                    }
-
-                    self.rescan_all();
+                    self.close_settings();
                 }
                 ui.add_space(8.0);
                 settings::draw_settings(ui, &mut self.config, &mut self.settings_state);

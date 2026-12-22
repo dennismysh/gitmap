@@ -14,8 +14,8 @@ pub enum UpdateCheckStatus {
 }
 
 pub struct SettingsState {
-    folder_picker_result: Arc<Mutex<Option<Vec<PathBuf>>>>,
-    discover_root_picker_result: Arc<Mutex<Option<PathBuf>>>,
+    pub folder_picker_result: Arc<Mutex<Option<Vec<PathBuf>>>>,
+    pub discover_root_picker_result: Arc<Mutex<Option<PathBuf>>>,
     pub hex_input: String,
     pub file_picker_active: Arc<AtomicBool>,
     update_check_result: Arc<Mutex<Option<UpdateCheckStatus>>>,
@@ -36,6 +36,35 @@ impl SettingsState {
             icon_changed: false,
             update_triggered: None,
         }
+    }
+
+    /// Add folders chosen in a file picker to the config.
+    /// Returns whether there were any.
+    pub fn apply_picked_folders(&self, config: &mut Config) -> bool {
+        let root = self
+            .discover_root_picker_result
+            .try_lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let repos = self
+            .folder_picker_result
+            .try_lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let any = root.is_some() || repos.is_some();
+
+        if let Some(root) = root {
+            if !config.auto_discover_roots.contains(&root) {
+                config.auto_discover_roots.push(root);
+            }
+        }
+        for repo in repos.unwrap_or_default() {
+            config.untracked_repos.retain(|p| p != &repo);
+            if !config.tracked_repos.contains(&repo) {
+                config.tracked_repos.push(repo);
+            }
+        }
+        any
     }
 }
 
@@ -74,15 +103,6 @@ pub fn draw_settings(ui: &mut egui::Ui, config: &mut Config, state: &mut Setting
         // --- Watch Directories ---
         ui.label(egui::RichText::new("Watch Directories").strong().size(14.0));
         ui.add_space(4.0);
-
-        // Check for discover root picker result
-        if let Ok(mut guard) = state.discover_root_picker_result.try_lock() {
-            if let Some(path) = guard.take() {
-                if !config.auto_discover_roots.contains(&path) {
-                    config.auto_discover_roots.push(path);
-                }
-            }
-        }
 
         if config.auto_discover_roots.is_empty() {
             ui.label(
@@ -151,18 +171,6 @@ pub fn draw_settings(ui: &mut egui::Ui, config: &mut Config, state: &mut Setting
             });
         });
         ui.add_space(4.0);
-
-        // Check for folder picker results
-        if let Ok(mut guard) = state.folder_picker_result.try_lock() {
-            if let Some(paths) = guard.take() {
-                for path in paths {
-                    config.untracked_repos.retain(|p| p != &path);
-                    if !config.tracked_repos.contains(&path) {
-                        config.tracked_repos.push(path);
-                    }
-                }
-            }
-        }
 
         // List tracked repos with remove buttons
         let mut to_remove = None;
