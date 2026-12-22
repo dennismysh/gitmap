@@ -13,6 +13,10 @@ use crate::scan_worker::{ScanMessage, ScanWorker};
 use crate::discovery_watcher::DiscoveryWatcher;
 use crate::watcher::RepoWatcher;
 
+const CELL_SIZE: f32 = 14.0;
+const CELL_SPACING: f32 = 3.0;
+const LABEL_WIDTH: f32 = 30.0;
+
 #[derive(Debug)]
 pub enum TrayMessage {
     ToggleWindow { icon_rect: tray_icon::Rect },
@@ -31,6 +35,9 @@ pub struct GitMapApp {
     /// Stats changed since history.json was last saved
     history_changed: bool,
     hovered_info: Option<String>,
+    /// The view last drawn, to scroll to today when it changes. None when the
+    /// popover has just been opened.
+    drawn_view: Option<(ViewMode, i32, TimeRange)>,
     pub show_settings: bool,
     pub settings_state: SettingsState,
     identity: Option<GitIdentity>,
@@ -112,6 +119,7 @@ impl GitMapApp {
             scanning: false,
             history_changed: false,
             hovered_info: None,
+            drawn_view: None,
             show_settings: false,
             settings_state,
             identity,
@@ -351,18 +359,46 @@ impl GitMapApp {
         });
     }
 
-    fn draw_heatmap(&mut self, ui: &mut egui::Ui) {
-        let weeks = match self.config.view_mode {
+    /// The weeks shown in the current view, one per column.
+    fn visible_weeks(&self) -> Vec<Vec<chrono::NaiveDate>> {
+        match self.config.view_mode {
             ViewMode::Year => grid_dates(self.config.selected_year),
             ViewMode::Rolling => {
                 let today = chrono::Local::now().naive_local().date();
                 let start = today - chrono::Duration::days(self.config.time_range.days());
                 grid_dates_range(start, today)
             }
-        };
-        let cell_size = 14.0_f32;
-        let cell_spacing = 3.0_f32;
-        let label_width = 30.0_f32;
+        }
+    }
+
+    /// Where to scroll the heatmap when the view has just changed, or None to
+    /// leave it where the user put it.
+    ///
+    /// The grid can be wider than the window. This puts today at the right edge
+    /// so the visible part is recent history, not future weeks.
+    fn scroll_offset_for_new_view(&mut self, visible_width: f32) -> Option<f32> {
+        let view = (
+            self.config.view_mode,
+            self.config.selected_year,
+            self.config.time_range,
+        );
+        if self.drawn_view.replace(view) == Some(view) {
+            return None;
+        }
+        let today = chrono::Local::now().naive_local().date();
+        let column = self
+            .visible_weeks()
+            .iter()
+            .position(|week| week.contains(&today))?;
+        let right_edge = LABEL_WIDTH + (column + 1) as f32 * (CELL_SIZE + CELL_SPACING);
+        Some((right_edge - visible_width).max(0.0))
+    }
+
+    fn draw_heatmap(&mut self, ui: &mut egui::Ui) {
+        let weeks = self.visible_weeks();
+        let cell_size = CELL_SIZE;
+        let cell_spacing = CELL_SPACING;
+        let label_width = LABEL_WIDTH;
 
         let max_value = self
             .store
@@ -701,6 +737,10 @@ impl eframe::App for GitMapApp {
                     self.focus_lost_at = None;
                     self.visible = !self.visible;
                     if self.visible {
+                        // Always open on the present, including after New Year
+                        self.config.selected_year = chrono::Local::now().year();
+                        self.drawn_view = None;
+
                         // Position under the tray icon
                         // tray-icon gives physical pixels, egui expects logical points
                         if let Some(ref rect) = self.last_icon_rect {
@@ -796,7 +836,11 @@ impl eframe::App for GitMapApp {
                 self.draw_header(ui);
                 ui.add_space(12.0);
 
-                egui::ScrollArea::horizontal().show(ui, |ui| {
+                let mut scroll_area = egui::ScrollArea::horizontal();
+                if let Some(offset) = self.scroll_offset_for_new_view(ui.available_width()) {
+                    scroll_area = scroll_area.horizontal_scroll_offset(offset);
+                }
+                scroll_area.show(ui, |ui| {
                     self.draw_heatmap(ui);
                 });
 
