@@ -64,7 +64,8 @@ fn git_cli_stats(repo_path: &Path, identity: &GitIdentity) -> HashMap<NaiveDate,
 
 #[test]
 fn audit_scanner_accuracy() {
-    let config = Config::load();
+    let config = Config::load_from(&gitmap::config::data_dir().join("config.json"))
+        .unwrap_or_default();
 
     if config.tracked_repos.is_empty() {
         eprintln!("No tracked repos configured — skipping audit");

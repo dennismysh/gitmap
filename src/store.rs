@@ -31,6 +31,15 @@ impl CommitStore {
         self.repos.get(path)
     }
 
+    /// Repos whose commits can't be found because git has no name or email set.
+    pub fn repos_without_identity(&self) -> Vec<PathBuf> {
+        self.repos
+            .iter()
+            .filter(|(_, stats)| stats.identity.is_empty())
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
     /// Set a repo's stats, replacing whatever was stored for it before.
     pub fn set_repo(&mut self, path: &Path, stats: RepoStats) {
         self.repos.insert(path.to_path_buf(), stats);

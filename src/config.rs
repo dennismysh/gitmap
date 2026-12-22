@@ -1,6 +1,7 @@
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimeRange {
@@ -175,22 +176,52 @@ fn config_path() -> PathBuf {
 }
 
 impl Config {
-    pub fn load() -> Self {
-        let path = config_path();
-        if path.exists() {
-            let contents = std::fs::read_to_string(&path).unwrap_or_default();
-            serde_json::from_str(&contents).unwrap_or_default()
-        } else {
-            Self::default()
+    /// Load the saved config, or the defaults on first run.
+    ///
+    /// An unreadable config is moved aside rather than overwritten by the next
+    /// save, and the returned message tells the user where it went.
+    pub fn load() -> (Self, Option<String>) {
+        Self::load_or_reset(&config_path())
+    }
+
+    pub fn load_or_reset(path: &Path) -> (Self, Option<String>) {
+        match Self::load_from(path) {
+            Ok(config) => return (config, None),
+            Err(e) if e.kind() == ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) => eprintln!("Could not read {}: {}", path.display(), e),
         }
+        let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let backup = path.with_file_name(format!("config-unreadable-{timestamp}.json"));
+        let message = match std::fs::rename(path, &backup) {
+            Ok(()) => format!(
+                "Your settings could not be read, so they were reset. The old file is {}",
+                backup.display()
+            ),
+            Err(_) => "Your settings could not be read, so they were reset.".to_string(),
+        };
+        (Self::default(), Some(message))
+    }
+
+    pub fn load_from(path: &Path) -> std::io::Result<Self> {
+        let contents = std::fs::read_to_string(path)?;
+        serde_json::from_str(&contents).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = config_path();
+        self.save_to(&config_path())
+    }
+
+    /// Writes to a temporary file first, so being killed mid-save cannot leave
+    /// a truncated config behind.
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        // Write through a symlink instead of replacing it
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(&path, json)
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, &path)
     }
 }

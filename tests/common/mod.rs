@@ -73,6 +73,29 @@ impl Harness {
         self.ctx.run(input, |ctx| self.app.update(ctx, &mut frame))
     }
 
+    /// Text drawn fully inside the window.
+    pub fn visible_text(&mut self) -> Vec<String> {
+        self.frame()
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text)
+                    if clipped
+                        .clip_rect
+                        .expand(1.0)
+                        .contains_rect(text.visual_bounding_rect()) =>
+                {
+                    Some(text.galley.text().to_string())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn shows(&mut self, text: &str) -> bool {
+        self.visible_text().iter().any(|t| t.contains(text))
+    }
+
     pub fn run_until(&mut self, what: &str, done: impl Fn(&GitMapApp) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !done(&self.app) {
