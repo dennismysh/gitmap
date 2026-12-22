@@ -73,7 +73,7 @@ fn main() -> eframe::Result<()> {
 
             let mut app = GitMapApp::new(tray_rx, config, store);
             app.set_tray_icon(tray);
-            app.initial_scan();
+            app.rescan_all();
             Ok(Box::new(app))
         }),
     )

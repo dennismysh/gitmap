@@ -1,5 +1,5 @@
 use chrono::NaiveDate;
-use git2::{Repository, Sort};
+use git2::{Oid, Repository};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -21,7 +21,16 @@ impl DayStats {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Daily stats for one repo, plus what they were computed from, so a later
+/// scan can apply only the difference.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoStats {
+    head: String,
+    identity: GitIdentity,
+    pub days: HashMap<NaiveDate, DayStats>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitIdentity {
     pub name: String,
     pub email: String,
@@ -36,19 +45,88 @@ pub fn detect_identity(repo_path: &Path) -> Result<GitIdentity, git2::Error> {
     Ok(GitIdentity { name, email })
 }
 
-/// Scan a git repository and return daily commit stats.
+/// Bring a repo's stats up to date with its current HEAD.
 ///
-/// If `since` is provided, only commits after that date are included.
+/// Returns `None` if nothing changed since `previous`. Otherwise only commits
+/// that became reachable or unreachable since then are visited, so the result
+/// always equals a full scan, including after a rebase or branch switch.
+pub fn update_repo(
+    repo_path: &Path,
+    identity: &GitIdentity,
+    previous: Option<&RepoStats>,
+) -> Result<Option<RepoStats>, git2::Error> {
+    let repo = Repository::open(repo_path)?;
+    let head = repo.head()?.peel_to_commit()?.id();
+
+    let previous = previous.filter(|p| p.identity == *identity);
+    if previous.is_some_and(|p| p.head == head.to_string()) {
+        return Ok(None);
+    }
+
+    // The old HEAD may have been garbage collected; fall back to a full scan.
+    let days = match previous.and_then(|p| apply_head_change(&repo, identity, p, head).ok()) {
+        Some(days) => days,
+        None => collect_stats(&repo, identity, head, None)?,
+    };
+
+    Ok(Some(RepoStats {
+        head: head.to_string(),
+        identity: identity.clone(),
+        days,
+    }))
+}
+
+fn apply_head_change(
+    repo: &Repository,
+    identity: &GitIdentity,
+    previous: &RepoStats,
+    head: Oid,
+) -> Result<HashMap<NaiveDate, DayStats>, git2::Error> {
+    let old_head = Oid::from_str(&previous.head)?;
+    let added = collect_stats(repo, identity, head, Some(old_head))?;
+    let removed = collect_stats(repo, identity, old_head, Some(head))?;
+
+    let mut days = previous.days.clone();
+    for (date, stats) in added {
+        days.entry(date)
+            .and_modify(|day| *day = day.merge(&stats))
+            .or_insert(stats);
+    }
+    for (date, stats) in removed {
+        if let Some(day) = days.get_mut(&date) {
+            day.commits = day.commits.saturating_sub(stats.commits);
+            day.insertions = day.insertions.saturating_sub(stats.insertions);
+            day.deletions = day.deletions.saturating_sub(stats.deletions);
+        }
+    }
+    days.retain(|_, day| day.commits > 0);
+    Ok(days)
+}
+
+/// Scan a git repository's full history and return daily commit stats.
+///
 /// Commits are filtered to only those matching the given identity (by name or email).
 pub fn scan_repo(
     repo_path: &Path,
     identity: &GitIdentity,
-    since: Option<NaiveDate>,
 ) -> Result<HashMap<NaiveDate, DayStats>, git2::Error> {
     let repo = Repository::open(repo_path)?;
+    let head = repo.head()?.peel_to_commit()?.id();
+    collect_stats(&repo, identity, head, None)
+}
+
+/// Collect stats for commits reachable from `from` but not from `hide`.
+fn collect_stats(
+    repo: &Repository,
+    identity: &GitIdentity,
+    from: Oid,
+    hide: Option<Oid>,
+) -> Result<HashMap<NaiveDate, DayStats>, git2::Error> {
     let mut revwalk = repo.revwalk()?;
-    revwalk.push_head()?;
-    revwalk.set_sorting(Sort::TIME)?;
+    revwalk.push(from)?;
+    if let Some(hide) = hide {
+        revwalk.hide(hide)?;
+    }
 
     let mut stats: HashMap<NaiveDate, DayStats> = HashMap::new();
 
@@ -56,7 +134,9 @@ pub fn scan_repo(
         let oid = oid_result?;
         let commit = repo.find_commit(oid)?;
 
-        let git_time = commit.time();
+        // Author date, like GitHub: the commit date moves on rebase or amend.
+        let author = commit.author();
+        let git_time = author.when();
         let timestamp = git_time.seconds();
         let offset_minutes = git_time.offset_minutes();
         let offset = chrono::FixedOffset::east_opt(offset_minutes * 60)
@@ -65,13 +145,6 @@ pub fn scan_repo(
             .map(|dt| dt.with_timezone(&offset).date_naive())
             .unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
 
-        if let Some(since_date) = since {
-            if date <= since_date {
-                break;
-            }
-        }
-
-        let author = commit.author();
         let author_name = author.name().unwrap_or("");
         let author_email = author.email().unwrap_or("");
 

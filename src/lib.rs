@@ -3,6 +3,7 @@ pub mod icons;
 pub mod discovery;
 pub mod discovery_watcher;
 pub mod heatmap;
+pub mod scan_worker;
 pub mod scanner;
 pub mod store;
 pub mod ui;

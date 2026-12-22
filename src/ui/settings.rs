@@ -1,4 +1,6 @@
 use crate::config::Config;
+use crate::heatmap::parse_hex;
+use crate::updater::UpdateInfo;
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,14 +14,14 @@ pub enum UpdateCheckStatus {
 }
 
 pub struct SettingsState {
-    folder_picker_result: Arc<Mutex<Option<Vec<PathBuf>>>>,
-    discover_root_picker_result: Arc<Mutex<Option<PathBuf>>>,
+    pub folder_picker_result: Arc<Mutex<Option<Vec<PathBuf>>>>,
+    pub discover_root_picker_result: Arc<Mutex<Option<PathBuf>>>,
     pub hex_input: String,
     pub file_picker_active: Arc<AtomicBool>,
     update_check_result: Arc<Mutex<Option<UpdateCheckStatus>>>,
     pub update_check_status: Option<UpdateCheckStatus>,
     pub icon_changed: bool,
-    pub update_triggered: Option<String>,
+    pub update_triggered: Option<UpdateInfo>,
 }
 
 impl SettingsState {
@@ -34,6 +36,35 @@ impl SettingsState {
             icon_changed: false,
             update_triggered: None,
         }
+    }
+
+    /// Add folders chosen in a file picker to the config.
+    /// Returns whether there were any.
+    pub fn apply_picked_folders(&self, config: &mut Config) -> bool {
+        let root = self
+            .discover_root_picker_result
+            .try_lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let repos = self
+            .folder_picker_result
+            .try_lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let any = root.is_some() || repos.is_some();
+
+        if let Some(root) = root {
+            if !config.auto_discover_roots.contains(&root) {
+                config.auto_discover_roots.push(root);
+            }
+        }
+        for repo in repos.unwrap_or_default() {
+            config.untracked_repos.retain(|p| p != &repo);
+            if !config.tracked_repos.contains(&repo) {
+                config.tracked_repos.push(repo);
+            }
+        }
+        any
     }
 }
 
@@ -72,15 +103,6 @@ pub fn draw_settings(ui: &mut egui::Ui, config: &mut Config, state: &mut Setting
         // --- Watch Directories ---
         ui.label(egui::RichText::new("Watch Directories").strong().size(14.0));
         ui.add_space(4.0);
-
-        // Check for discover root picker result
-        if let Ok(mut guard) = state.discover_root_picker_result.try_lock() {
-            if let Some(path) = guard.take() {
-                if !config.auto_discover_roots.contains(&path) {
-                    config.auto_discover_roots.push(path);
-                }
-            }
-        }
 
         if config.auto_discover_roots.is_empty() {
             ui.label(
@@ -149,18 +171,6 @@ pub fn draw_settings(ui: &mut egui::Ui, config: &mut Config, state: &mut Setting
             });
         });
         ui.add_space(4.0);
-
-        // Check for folder picker results
-        if let Ok(mut guard) = state.folder_picker_result.try_lock() {
-            if let Some(paths) = guard.take() {
-                for path in paths {
-                    config.untracked_repos.retain(|p| p != &path);
-                    if !config.tracked_repos.contains(&path) {
-                        config.tracked_repos.push(path);
-                    }
-                }
-            }
-        }
 
         // List tracked repos with remove buttons
         let mut to_remove = None;
@@ -295,7 +305,7 @@ pub fn draw_settings(ui: &mut egui::Ui, config: &mut Config, state: &mut Setting
 
         ui.horizontal(|ui| {
             for (name, hex) in &PRESET_COLORS {
-                let [r, g, b] = parse_hex_rgb(hex);
+                let [r, g, b] = parse_hex(hex).unwrap_or_default();
                 let selected = config.accent_color == *hex;
                 let size = if selected { 24.0 } else { 20.0 };
                 let (rect, response) =
@@ -323,12 +333,9 @@ pub fn draw_settings(ui: &mut egui::Ui, config: &mut Config, state: &mut Setting
             // Custom hex color preview swatch
             let is_preset = PRESET_COLORS.iter().any(|(_, hex)| config.accent_color == *hex);
             let trimmed = state.hex_input.trim();
-            let valid_hex = trimmed.len() == 7 && trimmed.starts_with('#');
-            let [cr, cg, cb] = if valid_hex {
-                parse_hex_rgb(trimmed)
-            } else {
-                [80, 80, 80]
-            };
+            let custom_rgb = parse_hex(trimmed).filter(|_| trimmed.starts_with('#'));
+            let valid_hex = custom_rgb.is_some();
+            let [cr, cg, cb] = custom_rgb.unwrap_or([80, 80, 80]);
             let custom_selected = !is_preset && valid_hex && config.accent_color == trimmed;
             let size = if custom_selected { 24.0 } else { 20.0 };
             let (rect, response) =
@@ -358,7 +365,7 @@ pub fn draw_settings(ui: &mut egui::Ui, config: &mut Config, state: &mut Setting
             let response = ui.text_edit_singleline(&mut state.hex_input);
             if response.lost_focus() {
                 let trimmed = state.hex_input.trim();
-                if trimmed.len() == 7 && trimmed.starts_with('#') {
+                if trimmed.starts_with('#') && parse_hex(trimmed).is_some() {
                     config.accent_color = trimmed.to_string();
                 }
             }
@@ -431,7 +438,10 @@ pub fn draw_settings(ui: &mut egui::Ui, config: &mut Config, state: &mut Setting
                             .color(egui::Color32::from_rgb(88, 166, 255)),
                     );
                     if ui.small_button("Update").clicked() {
-                        state.update_triggered = Some(download_url.clone());
+                        state.update_triggered = Some(UpdateInfo {
+                            version: version.clone(),
+                            download_url: download_url.clone(),
+                        });
                     }
                 }
                 Some(UpdateCheckStatus::Error) => {
@@ -445,12 +455,4 @@ pub fn draw_settings(ui: &mut egui::Ui, config: &mut Config, state: &mut Setting
             }
         });
     });
-}
-
-fn parse_hex_rgb(hex: &str) -> [u8; 3] {
-    let hex = hex.trim_start_matches('#');
-    let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(0);
-    let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(0);
-    let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(0);
-    [r, g, b]
 }

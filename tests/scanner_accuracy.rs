@@ -40,7 +40,7 @@ fn test_commit_date_uses_author_timezone() {
         email: "test@example.com".to_string(),
     };
 
-    let stats = scan_repo(repo.path(), &identity, None).unwrap();
+    let stats = scan_repo(repo.path(), &identity).unwrap();
     let feb16 = NaiveDate::from_ymd_opt(2026, 2, 16).unwrap();
 
     assert!(
@@ -51,51 +51,24 @@ fn test_commit_date_uses_author_timezone() {
 }
 
 #[test]
-fn test_incremental_scan_excludes_since_date() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path();
-
-    Command::new("git").args(["init"]).current_dir(path).output().unwrap();
-    Command::new("git").args(["config", "user.name", "Test User"]).current_dir(path).output().unwrap();
-    Command::new("git").args(["config", "user.email", "test@example.com"]).current_dir(path).output().unwrap();
-
-    // Commit on Feb 10
-    std::fs::write(path.join("a.txt"), "aaa\n").unwrap();
-    Command::new("git").args(["add", "."]).current_dir(path).output().unwrap();
-    Command::new("git")
-        .args(["commit", "-m", "first"])
-        .env("GIT_AUTHOR_DATE", "2026-02-10 12:00:00 +0000")
-        .env("GIT_COMMITTER_DATE", "2026-02-10 12:00:00 +0000")
-        .current_dir(path)
+fn test_rebased_commit_keeps_its_author_date() {
+    let repo = create_repo_with_dated_commit("2026-01-05 12:00:00", "+0000");
+    // Rewrite it as a later rebase or amend would: new commit date, same author date
+    let output = Command::new("git")
+        .args(["commit", "--amend", "--no-edit"])
+        .env("GIT_COMMITTER_DATE", "2026-06-01 12:00:00 +0000")
+        .current_dir(repo.path())
         .output()
         .unwrap();
-
-    // Commit on Feb 15
-    std::fs::write(path.join("b.txt"), "bbb\n").unwrap();
-    Command::new("git").args(["add", "."]).current_dir(path).output().unwrap();
-    Command::new("git")
-        .args(["commit", "-m", "second"])
-        .env("GIT_AUTHOR_DATE", "2026-02-15 12:00:00 +0000")
-        .env("GIT_COMMITTER_DATE", "2026-02-15 12:00:00 +0000")
-        .current_dir(path)
-        .output()
-        .unwrap();
+    assert!(output.status.success(), "{output:?}");
 
     let identity = GitIdentity {
         name: "Test User".to_string(),
         email: "test@example.com".to_string(),
     };
-
-    // Incremental scan since Feb 15 should NOT include the Feb 15 commit
-    // (it was already counted in a previous full scan)
-    let since = NaiveDate::from_ymd_opt(2026, 2, 15).unwrap();
-    let stats = scan_repo(path, &identity, Some(since)).unwrap();
-
-    let feb15 = NaiveDate::from_ymd_opt(2026, 2, 15).unwrap();
-    assert!(
-        !stats.contains_key(&feb15),
-        "Incremental scan with since=Feb15 should exclude Feb 15 commits to prevent double-counting"
-    );
+    let stats = scan_repo(repo.path(), &identity).unwrap();
+    let dates: Vec<_> = stats.keys().copied().collect();
+    assert_eq!(dates, [NaiveDate::from_ymd_opt(2026, 1, 5).unwrap()]);
 }
 
 #[test]
@@ -116,7 +89,7 @@ fn test_scan_filters_by_matching_identity_name_or_email() {
         name: "Personal Name".to_string(),
         email: "personal@email.com".to_string(),
     };
-    let stats = scan_repo(path, &personal, None).unwrap();
+    let stats = scan_repo(path, &personal).unwrap();
     assert!(stats.is_empty(), "Personal identity should not match work commits");
 
     // Using identity with matching email should match
@@ -124,7 +97,7 @@ fn test_scan_filters_by_matching_identity_name_or_email() {
         name: "Different Name".to_string(),
         email: "work@company.com".to_string(),
     };
-    let stats = scan_repo(path, &email_match, None).unwrap();
+    let stats = scan_repo(path, &email_match).unwrap();
     assert!(!stats.is_empty(), "Matching email should find commits even with different name");
 }
 
@@ -165,7 +138,7 @@ fn test_exact_insertion_deletion_counts() {
         email: "test@example.com".to_string(),
     };
 
-    let stats = scan_repo(path, &identity, None).unwrap();
+    let stats = scan_repo(path, &identity).unwrap();
     let mar1 = NaiveDate::from_ymd_opt(2026, 3, 1).unwrap();
     let day = stats.get(&mar1).expect("Should have stats for Mar 1");
 
@@ -200,7 +173,7 @@ fn test_initial_commit_skips_line_stats() {
         email: "test@example.com".to_string(),
     };
 
-    let stats = scan_repo(path, &identity, None).unwrap();
+    let stats = scan_repo(path, &identity).unwrap();
     let apr1 = NaiveDate::from_ymd_opt(2026, 4, 1).unwrap();
     let day = stats.get(&apr1).expect("Should have stats for Apr 1");
 
@@ -214,7 +187,7 @@ fn test_merge_commit_uses_first_parent_diff() {
     let dir = TempDir::new().unwrap();
     let path = dir.path();
 
-    Command::new("git").args(["init"]).current_dir(path).output().unwrap();
+    Command::new("git").args(["init", "-b", "main"]).current_dir(path).output().unwrap();
     Command::new("git").args(["config", "user.name", "Test User"]).current_dir(path).output().unwrap();
     Command::new("git").args(["config", "user.email", "test@example.com"]).current_dir(path).output().unwrap();
 
@@ -256,7 +229,7 @@ fn test_merge_commit_uses_first_parent_diff() {
         email: "test@example.com".to_string(),
     };
 
-    let stats = scan_repo(path, &identity, None).unwrap();
+    let stats = scan_repo(path, &identity).unwrap();
     let may1 = NaiveDate::from_ymd_opt(2026, 5, 1).unwrap();
     let day = stats.get(&may1).expect("Should have stats for May 1");
 

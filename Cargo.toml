@@ -1,6 +1,6 @@
 [package]
 name = "gitmap"
-version = "0.5.4"
+version = "0.5.5"
 edition = "2021"
 license = "MIT"
 
@@ -25,6 +25,7 @@ rfd = "0.15"
 walkdir = "2"
 dirs = "6"
 ureq = "3"
+semver = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

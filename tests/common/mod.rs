@@ -1,0 +1,120 @@
+//! Drives the real app without a window.
+#![allow(dead_code)] // each test file uses a different part
+
+use eframe::egui;
+use eframe::App;
+use gitmap::config::Config;
+use gitmap::store::CommitStore;
+use gitmap::ui::popover::{GitMapApp, TrayMessage};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{mpsc, OnceLock};
+use std::time::{Duration, Instant};
+
+pub struct Harness {
+    pub app: GitMapApp,
+    tray: mpsc::Sender<TrayMessage>,
+    ctx: egui::Context,
+    pub focused: bool,
+    /// Input for the next frame
+    pub events: Vec<egui::Event>,
+}
+
+impl Harness {
+    /// The popover, open and focused.
+    pub fn open() -> Self {
+        // The app saves its config and history, so keep it out of the real ones
+        static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
+        HOME.get_or_init(|| {
+            let home = tempfile::tempdir().unwrap();
+            std::env::set_var("HOME", home.path());
+            std::env::set_var("XDG_DATA_HOME", home.path());
+            home
+        });
+
+        let (tray, tray_rx) = mpsc::channel();
+        let mut harness = Self {
+            app: GitMapApp::new(tray_rx, Config::default(), CommitStore::new()),
+            tray,
+            ctx: egui::Context::default(),
+            focused: true,
+            events: Vec::new(),
+        };
+        harness.click_tray_icon();
+        harness.frame();
+        harness
+    }
+
+    /// The popover with settings showing.
+    pub fn with_settings_open() -> Self {
+        let mut harness = Self::open();
+        harness.app.show_settings = true;
+        harness.frame();
+        assert!(harness.app.show_settings);
+        harness
+    }
+
+    pub fn click_tray_icon(&self) {
+        let icon_rect = tray_icon::Rect::default();
+        self.tray.send(TrayMessage::ToggleWindow { icon_rect }).unwrap();
+    }
+
+    pub fn frame(&mut self) -> egui::FullOutput {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(420.0, 370.0),
+            )),
+            events: std::mem::take(&mut self.events),
+            ..Default::default()
+        };
+        input.viewports.entry(input.viewport_id).or_default().focused = Some(self.focused);
+        let mut frame = eframe::Frame::_new_kittest();
+        self.ctx.run(input, |ctx| self.app.update(ctx, &mut frame))
+    }
+
+    pub fn run_until(&mut self, what: &str, done: impl Fn(&GitMapApp) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(&self.app) {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            self.frame();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub fn assert_repo_is_live(&mut self, repo: &Path) {
+        self.run_until("settings closed", |app| !app.show_settings);
+        self.run_until("repo scanned", |app| commits(app) == 1);
+        std::thread::sleep(Duration::from_millis(500));
+        commit(repo);
+        self.run_until("new commit noticed", |app| commits(app) == 2);
+    }
+}
+
+pub fn commits(app: &GitMapApp) -> u32 {
+    app.store.stats().values().map(|day| day.commits).sum()
+}
+
+fn git(repo: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+}
+
+pub fn commit(repo: &Path) {
+    git(repo, &["commit", "--allow-empty", "-m", "commit"]);
+}
+
+pub fn init_repo(root: &Path) -> PathBuf {
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    commit(&repo);
+    repo
+}

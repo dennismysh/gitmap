@@ -9,9 +9,13 @@ use crate::heatmap::{color_for_level, grid_dates, grid_dates_range, level_for_va
 use crate::scanner::{self, GitIdentity};
 use crate::store::CommitStore;
 use crate::ui::settings::{self, SettingsState};
-use crate::discovery::discover_repos;
+use crate::scan_worker::{ScanMessage, ScanWorker};
 use crate::discovery_watcher::DiscoveryWatcher;
 use crate::watcher::RepoWatcher;
+
+const CELL_SIZE: f32 = 14.0;
+const CELL_SPACING: f32 = 3.0;
+const LABEL_WIDTH: f32 = 30.0;
 
 #[derive(Debug)]
 pub enum TrayMessage {
@@ -25,9 +29,17 @@ pub struct GitMapApp {
     visible: bool,
     pub config: Config,
     pub store: CommitStore,
+    scan_worker: ScanWorker,
+    /// A full rescan is running
+    scanning: bool,
+    /// Stats changed since history.json was last saved
+    history_changed: bool,
     hovered_info: Option<String>,
+    /// The view last drawn, to scroll to today when it changes. None when the
+    /// popover has just been opened.
+    drawn_view: Option<(ViewMode, i32, TimeRange)>,
     pub show_settings: bool,
-    settings_state: SettingsState,
+    pub settings_state: SettingsState,
     identity: Option<GitIdentity>,
     watcher: Option<RepoWatcher>,
     last_icon_rect: Option<tray_icon::Rect>,
@@ -40,13 +52,16 @@ pub struct GitMapApp {
     update_rx: Option<mpsc::Receiver<crate::updater::UpdateInfo>>,
     available_update: Option<crate::updater::UpdateInfo>,
     update_in_progress: bool,
+    /// The update being installed, and where its result will arrive
+    install: Option<(crate::updater::UpdateInfo, mpsc::Receiver<Result<(), String>>)>,
+    update_failed: bool,
     last_update_check: std::time::Instant,
     discovery_watcher: Option<DiscoveryWatcher>,
     tray_icon: Option<tray_icon::TrayIcon>,
 }
 
 impl GitMapApp {
-    pub fn new(tray_rx: mpsc::Receiver<TrayMessage>, mut config: Config, store: CommitStore) -> Self {
+    pub fn new(tray_rx: mpsc::Receiver<TrayMessage>, config: Config, store: CommitStore) -> Self {
         let identity = config
             .tracked_repos
             .first()
@@ -56,18 +71,6 @@ impl GitMapApp {
         if let Some(ref mut w) = watcher {
             for repo in &config.tracked_repos {
                 let _ = w.watch_repo(repo);
-            }
-        }
-
-        // Startup discovery: scan all discover roots for new repos
-        for root in &config.auto_discover_roots {
-            let discovered = discover_repos(root);
-            for repo in discovered {
-                if !config.tracked_repos.contains(&repo)
-                    && !config.untracked_repos.contains(&repo)
-                {
-                    config.tracked_repos.push(repo);
-                }
             }
         }
 
@@ -112,7 +115,11 @@ impl GitMapApp {
             visible: false,
             config,
             store,
+            scan_worker: ScanWorker::new(),
+            scanning: false,
+            history_changed: false,
             hovered_info: None,
+            drawn_view: None,
             show_settings: false,
             settings_state,
             identity,
@@ -127,6 +134,8 @@ impl GitMapApp {
             update_rx: Some(update_rx),
             available_update: None,
             update_in_progress: false,
+            install: None,
+            update_failed: false,
             last_update_check: std::time::Instant::now(),
             discovery_watcher,
             tray_icon: None,
@@ -137,31 +146,151 @@ impl GitMapApp {
         self.tray_icon = Some(tray);
     }
 
-    pub fn initial_scan(&mut self) {
-        // Full rescan: start fresh to avoid double-counting
-        self.store = CommitStore::new();
-        for repo in &self.config.tracked_repos {
-            // Detect identity per-repo to handle different user configs
-            let identity = match scanner::detect_identity(repo) {
-                Ok(id) => id,
-                Err(_) => continue,
-            };
-            if let Ok(stats) = scanner::scan_repo(repo, &identity, None) {
-                self.store.merge(stats);
+    /// Leave the settings panel, if open, and apply what changed in it.
+    /// Every way of closing settings must go through here.
+    fn close_settings(&mut self) {
+        if self.show_settings {
+            self.show_settings = false;
+            self.apply_settings();
+        }
+    }
+
+    /// Save the config and make watchers and stats match it.
+    fn apply_settings(&mut self) {
+        let _ = self.config.save();
+
+        // Watch added repos and stop watching removed ones
+        if let Some(ref mut w) = self.watcher {
+            w.sync(&self.config.tracked_repos);
+        }
+
+        // Rebuild discovery watcher with current roots
+        self.discovery_watcher = DiscoveryWatcher::new().ok();
+        if let Some(ref mut dw) = self.discovery_watcher {
+            for root in &self.config.auto_discover_roots {
+                let _ = dw.watch_root(root);
             }
         }
+
+        self.rescan_all();
+    }
+
+    /// Search watch directories and rescan every repo in the background.
+    /// Existing stats stay on screen until each repo's new ones arrive.
+    pub fn rescan_all(&mut self) {
+        self.store.retain_repos(&self.config.tracked_repos);
+        self.scan_worker.rescan_all(
+            self.config.tracked_repos.clone(),
+            self.config.auto_discover_roots.clone(),
+        );
+        self.scanning = true;
+        self.history_changed = true;
+
         // Update the display identity from first repo (for settings UI)
         self.identity = self
             .config
             .tracked_repos
             .first()
             .and_then(|p| scanner::detect_identity(p).ok());
-        let history_path = crate::config::data_dir().join("history.json");
-        let _ = self.store.save_to(&history_path);
 
         // Re-apply Finder icon if not default (handles auto-update resetting resource fork)
         if self.config.icon_color != crate::config::IconColor::Green {
             crate::icons::set_finder_icon(self.config.icon_color);
+        }
+    }
+
+    /// Apply results from the scan worker.
+    fn poll_scan_worker(&mut self) {
+        while let Some(message) = self.scan_worker.try_recv() {
+            match message {
+                ScanMessage::Discovered { root, repos } => {
+                    // The directory may have been removed in settings meanwhile
+                    if self.config.auto_discover_roots.contains(&root) {
+                        for repo in repos {
+                            self.track_discovered(repo);
+                        }
+                    }
+                }
+                ScanMessage::Scanned { repo, stats } => {
+                    if !self.config.tracked_repos.contains(&repo) {
+                        continue;
+                    }
+                    match stats {
+                        Some(stats) => self.store.set_repo(&repo, stats),
+                        None => self.store.remove_repo(&repo),
+                    }
+                    self.history_changed = true;
+                }
+                ScanMessage::Idle => {
+                    self.scanning = false;
+                    if std::mem::take(&mut self.history_changed) {
+                        let history_path = crate::config::data_dir().join("history.json");
+                        let _ = self.store.save_to(&history_path);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Track, watch and scan a discovered repo, unless it is already tracked
+    /// or the user removed it.
+    fn track_discovered(&mut self, repo: std::path::PathBuf) {
+        if self.config.tracked_repos.contains(&repo) || self.config.untracked_repos.contains(&repo)
+        {
+            return;
+        }
+        if let Some(ref mut w) = self.watcher {
+            let _ = w.watch_repo(&repo);
+        }
+        self.scan_worker.scan(&repo);
+        self.config.tracked_repos.push(repo);
+        let _ = self.config.save();
+    }
+
+    /// Download and install an update in the background.
+    fn start_update(&mut self, info: crate::updater::UpdateInfo) {
+        if self.update_in_progress {
+            return;
+        }
+        self.update_in_progress = true;
+        self.update_failed = false;
+        let url = info.download_url.clone();
+        let (tx, rx) = mpsc::channel();
+        self.install = Some((info, rx));
+        std::thread::spawn(move || {
+            let result = crate::updater::download_and_install(&url).map_err(|e| e.to_string());
+            let _ = tx.send(result);
+        });
+    }
+
+    /// Relaunch once an update is installed, or offer it again if it failed.
+    fn poll_install(&mut self, ctx: &egui::Context) {
+        let result = match self.install {
+            Some((_, ref rx)) => match rx.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => Err("installer stopped".to_string()),
+            },
+            None => return,
+        };
+        let Some((info, _)) = self.install.take() else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                // Save before relaunching: the new process reads this config
+                self.config.last_updated_version = Some(info.version);
+                let _ = self.config.save();
+                let _ = std::process::Command::new(crate::updater::INSTALLED_BINARY).spawn();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                eprintln!("Update to v{} failed: {}", info.version, e);
+                self.update_in_progress = false;
+                self.update_failed = true;
+                self.binary_changed_at = None;
+                self.available_update = Some(info);
+            }
         }
     }
 
@@ -230,18 +359,46 @@ impl GitMapApp {
         });
     }
 
-    fn draw_heatmap(&mut self, ui: &mut egui::Ui) {
-        let weeks = match self.config.view_mode {
+    /// The weeks shown in the current view, one per column.
+    fn visible_weeks(&self) -> Vec<Vec<chrono::NaiveDate>> {
+        match self.config.view_mode {
             ViewMode::Year => grid_dates(self.config.selected_year),
             ViewMode::Rolling => {
                 let today = chrono::Local::now().naive_local().date();
                 let start = today - chrono::Duration::days(self.config.time_range.days());
                 grid_dates_range(start, today)
             }
-        };
-        let cell_size = 14.0_f32;
-        let cell_spacing = 3.0_f32;
-        let label_width = 30.0_f32;
+        }
+    }
+
+    /// Where to scroll the heatmap when the view has just changed, or None to
+    /// leave it where the user put it.
+    ///
+    /// The grid can be wider than the window. This puts today at the right edge
+    /// so the visible part is recent history, not future weeks.
+    fn scroll_offset_for_new_view(&mut self, visible_width: f32) -> Option<f32> {
+        let view = (
+            self.config.view_mode,
+            self.config.selected_year,
+            self.config.time_range,
+        );
+        if self.drawn_view.replace(view) == Some(view) {
+            return None;
+        }
+        let today = chrono::Local::now().naive_local().date();
+        let column = self
+            .visible_weeks()
+            .iter()
+            .position(|week| week.contains(&today))?;
+        let right_edge = LABEL_WIDTH + (column + 1) as f32 * (CELL_SIZE + CELL_SPACING);
+        Some((right_edge - visible_width).max(0.0))
+    }
+
+    fn draw_heatmap(&mut self, ui: &mut egui::Ui) {
+        let weeks = self.visible_weeks();
+        let cell_size = CELL_SIZE;
+        let cell_spacing = CELL_SPACING;
+        let label_width = LABEL_WIDTH;
 
         let max_value = self
             .store
@@ -462,6 +619,11 @@ impl eframe::App for GitMapApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.set_visuals(egui::Visuals::dark());
 
+        // A folder picker can finish after settings has already closed
+        if self.settings_state.apply_picked_folders(&mut self.config) && !self.show_settings {
+            self.apply_settings();
+        }
+
         // Poll file watcher for changed repos
         let changed_repos = self
             .watcher
@@ -469,48 +631,24 @@ impl eframe::App for GitMapApp {
             .map(|w| w.poll_changed_repos())
             .unwrap_or_default();
 
-        if !changed_repos.is_empty() {
-            {
-                let since = self.store.most_recent_date();
-                for repo_path in &changed_repos {
-                    // Detect identity per-repo
-                    let identity = match scanner::detect_identity(repo_path) {
-                        Ok(id) => id,
-                        Err(_) => continue,
-                    };
-                    if let Ok(stats) = scanner::scan_repo(repo_path, &identity, since) {
-                        self.store.merge(stats);
-                    }
-                }
-                let history_path = crate::config::data_dir().join("history.json");
-                let _ = self.store.save_to(&history_path);
+        for repo in &changed_repos {
+            // A repo removed in settings is still watched until settings closes
+            if self.config.tracked_repos.contains(repo) {
+                self.scan_worker.scan(repo);
             }
         }
 
         // Poll discovery watcher for new repos
-        if let Some(ref mut dw) = self.discovery_watcher {
-            let new_repos = dw.poll_new_repos();
-            for repo in new_repos {
-                if !self.config.tracked_repos.contains(&repo)
-                    && !self.config.untracked_repos.contains(&repo)
-                {
-                    self.config.tracked_repos.push(repo.clone());
-                    // Start watching the new repo's .git
-                    if let Some(ref mut w) = self.watcher {
-                        let _ = w.watch_repo(&repo);
-                    }
-                    // Scan the new repo
-                    if let Ok(identity) = scanner::detect_identity(&repo) {
-                        if let Ok(stats) = scanner::scan_repo(&repo, &identity, None) {
-                            self.store.merge(stats);
-                        }
-                    }
-                    let _ = self.config.save();
-                    let history_path = crate::config::data_dir().join("history.json");
-                    let _ = self.store.save_to(&history_path);
-                }
-            }
+        let new_repos = self
+            .discovery_watcher
+            .as_mut()
+            .map(|dw| dw.poll_new_repos())
+            .unwrap_or_default();
+        for repo in new_repos {
+            self.track_discovered(repo);
         }
+
+        self.poll_scan_worker();
 
         // Check for binary update (auto-relaunch)
         if let Some(ref rx) = self.binary_watcher_rx {
@@ -555,28 +693,18 @@ impl eframe::App for GitMapApp {
                 if already_updated {
                     // Don't show banner or auto-update
                 } else if self.config.auto_update {
-                    self.update_in_progress = true;
-                    self.config.last_updated_version = Some(info.version.clone());
-                    let _ = self.config.save();
-                    let url = info.download_url.clone();
-                    let ctx_clone = ctx.clone();
-                    std::thread::spawn(move || {
-                        if crate::updater::download_and_install(&url).is_ok() {
-                            let _ = std::process::Command::new(
-                                "/Applications/GitMap.app/Contents/MacOS/gitmap",
-                            )
-                            .spawn();
-                            ctx_clone.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    });
+                    self.start_update(info);
                 } else {
                     self.available_update = Some(info);
                 }
             }
         }
 
-        // Periodic update check (every 6 hours)
-        if self.available_update.is_none()
+        self.poll_install(ctx);
+
+        // Periodic update check (every 6 hours). With auto-update on, keep checking
+        // after a failed install so it is retried.
+        if (self.available_update.is_none() || self.config.auto_update)
             && !self.update_in_progress
             && self.last_update_check.elapsed() >= std::time::Duration::from_secs(6 * 60 * 60)
         {
@@ -609,6 +737,10 @@ impl eframe::App for GitMapApp {
                     self.focus_lost_at = None;
                     self.visible = !self.visible;
                     if self.visible {
+                        // Always open on the present, including after New Year
+                        self.config.selected_year = chrono::Local::now().year();
+                        self.drawn_view = None;
+
                         // Position under the tray icon
                         // tray-icon gives physical pixels, egui expects logical points
                         if let Some(ref rect) = self.last_icon_rect {
@@ -626,7 +758,7 @@ impl eframe::App for GitMapApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     } else {
                         // Hide by moving off-screen
-                        self.show_settings = false;
+                        self.close_settings();
                         let _ = self.config.save();
                         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
                             egui::pos2(-10000.0, -10000.0),
@@ -656,7 +788,7 @@ impl eframe::App for GitMapApp {
                 && !self.file_picker_active.load(Ordering::Relaxed)
             {
                 self.visible = false;
-                self.show_settings = false;
+                self.close_settings();
                 self.focus_lost_at = None;
                 let _ = self.config.save();
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
@@ -679,45 +811,7 @@ impl eframe::App for GitMapApp {
 
             if self.show_settings {
                 if ui.button("\u{25C0} Back").clicked() {
-                    self.show_settings = false;
-                    let _ = self.config.save();
-
-                    // Re-detect identity
-                    self.identity = self
-                        .config
-                        .tracked_repos
-                        .first()
-                        .and_then(|p| scanner::detect_identity(p).ok());
-
-                    // Update watchers for any new repos
-                    if let Some(ref mut w) = self.watcher {
-                        for repo in &self.config.tracked_repos {
-                            let _ = w.watch_repo(repo);
-                        }
-                    }
-
-                    // Rebuild discovery watcher with current roots
-                    self.discovery_watcher = DiscoveryWatcher::new().ok();
-                    if let Some(ref mut dw) = self.discovery_watcher {
-                        for root in &self.config.auto_discover_roots {
-                            let _ = dw.watch_root(root);
-                        }
-                    }
-
-                    // Re-discover repos from all roots
-                    for root in &self.config.auto_discover_roots {
-                        let discovered = discover_repos(root);
-                        for repo in discovered {
-                            if !self.config.tracked_repos.contains(&repo)
-                                && !self.config.untracked_repos.contains(&repo)
-                            {
-                                self.config.tracked_repos.push(repo);
-                            }
-                        }
-                    }
-
-                    // Rescan
-                    self.initial_scan();
+                    self.close_settings();
                 }
                 ui.add_space(8.0);
                 settings::draw_settings(ui, &mut self.config, &mut self.settings_state);
@@ -735,24 +829,18 @@ impl eframe::App for GitMapApp {
                     crate::icons::set_finder_icon(self.config.icon_color);
                 }
 
-                if let Some(url) = self.settings_state.update_triggered.take() {
-                    self.update_in_progress = true;
-                    let ctx = ui.ctx().clone();
-                    std::thread::spawn(move || {
-                        if crate::updater::download_and_install(&url).is_ok() {
-                            let _ = std::process::Command::new(
-                                "/Applications/GitMap.app/Contents/MacOS/gitmap",
-                            )
-                            .spawn();
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    });
+                if let Some(info) = self.settings_state.update_triggered.take() {
+                    self.start_update(info);
                 }
             } else {
                 self.draw_header(ui);
                 ui.add_space(12.0);
 
-                egui::ScrollArea::horizontal().show(ui, |ui| {
+                let mut scroll_area = egui::ScrollArea::horizontal();
+                if let Some(offset) = self.scroll_offset_for_new_view(ui.available_width()) {
+                    scroll_area = scroll_area.horizontal_scroll_offset(offset);
+                }
+                scroll_area.show(ui, |ui| {
                     self.draw_heatmap(ui);
                 });
 
@@ -783,11 +871,19 @@ impl eframe::App for GitMapApp {
                             .size(11.0)
                             .color(egui::Color32::from_rgb(100, 110, 120)),
                     );
+                    if self.scanning {
+                        ui.label(
+                            egui::RichText::new("Scanning...")
+                                .size(11.0)
+                                .color(egui::Color32::from_rgb(100, 110, 120)),
+                        );
+                    }
                 });
 
                 self.draw_stats(ui);
 
                 // Update banner
+                let mut requested_update = None;
                 if let Some(ref info) = self.available_update {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -802,23 +898,23 @@ impl eframe::App for GitMapApp {
                                     .size(12.0)
                                     .color(egui::Color32::from_rgb(139, 148, 158)),
                             );
-                        } else if ui.small_button("Update").clicked() {
-                            self.update_in_progress = true;
-                            self.config.last_updated_version = Some(info.version.clone());
-                            let _ = self.config.save();
-                            let url = info.download_url.clone();
-                            let ctx = ui.ctx().clone();
-                            std::thread::spawn(move || {
-                                if crate::updater::download_and_install(&url).is_ok() {
-                                    let _ = std::process::Command::new(
-                                        "/Applications/GitMap.app/Contents/MacOS/gitmap",
-                                    )
-                                    .spawn();
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                }
-                            });
+                        } else {
+                            if self.update_failed {
+                                ui.label(
+                                    egui::RichText::new("Update failed")
+                                        .size(12.0)
+                                        .color(egui::Color32::from_rgb(248, 81, 73)),
+                                );
+                            }
+                            let label = if self.update_failed { "Retry" } else { "Update" };
+                            if ui.small_button(label).clicked() {
+                                requested_update = Some(info.clone());
+                            }
                         }
                     });
+                }
+                if let Some(info) = requested_update {
+                    self.start_update(info);
                 }
             }
         });
