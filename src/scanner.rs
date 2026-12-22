@@ -26,7 +26,7 @@ impl DayStats {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoStats {
     head: String,
-    identity: GitIdentity,
+    pub identity: GitIdentity,
     pub days: HashMap<NaiveDate, DayStats>,
 }
 
@@ -34,6 +34,19 @@ pub struct RepoStats {
 pub struct GitIdentity {
     pub name: String,
     pub email: String,
+}
+
+impl GitIdentity {
+    /// Whether neither a name nor an email is set, so no commit can match.
+    pub fn is_empty(&self) -> bool {
+        self.name.is_empty() && self.email.is_empty()
+    }
+
+    /// Whether a commit by this author belongs to this identity.
+    fn matches(&self, name: &str, email: &str) -> bool {
+        (!self.name.is_empty() && self.name == name)
+            || (!self.email.is_empty() && self.email == email)
+    }
 }
 
 /// Detect the git user.name and user.email configured for a repo.
@@ -148,7 +161,7 @@ fn collect_stats(
         let author_name = author.name().unwrap_or("");
         let author_email = author.email().unwrap_or("");
 
-        if author_name != identity.name && author_email != identity.email {
+        if !identity.matches(author_name, author_email) {
             continue;
         }
 

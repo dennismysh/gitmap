@@ -5,7 +5,7 @@ use gitmap::store::CommitStore;
 use gitmap::ui::popover::{GitMapApp, TrayMessage};
 
 fn main() -> eframe::Result<()> {
-    let config = Config::load();
+    let (config, config_warning) = Config::load();
 
     let history_path = gitmap::config::data_dir().join("history.json");
     let store = CommitStore::load_from(&history_path).unwrap_or_else(|_| CommitStore::new());
@@ -72,6 +72,7 @@ fn main() -> eframe::Result<()> {
                 .unwrap();
 
             let mut app = GitMapApp::new(tray_rx, config, store);
+            app.config_warning = config_warning;
             app.set_tray_icon(tray);
             app.rescan_all();
             Ok(Box::new(app))

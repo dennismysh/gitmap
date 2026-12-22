@@ -2,6 +2,7 @@ use semver::Version;
 use std::error::Error;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 const INSTALLED_APP: &str = "/Applications/GitMap.app";
 pub const INSTALLED_BINARY: &str = "/Applications/GitMap.app/Contents/MacOS/gitmap";
@@ -15,54 +16,51 @@ pub struct UpdateInfo {
 }
 
 /// Check GitHub Releases API for a newer version.
-/// Returns None if up to date or on any error.
-pub fn check_for_update() -> Option<UpdateInfo> {
+/// Returns Ok(None) if up to date.
+pub fn check_for_update() -> Result<Option<UpdateInfo>, Box<dyn Error>> {
     let url = format!(
         "https://api.github.com/repos/{}/releases/latest",
         GITHUB_REPO
     );
 
     let response = ureq::get(&url)
+        .config()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .build()
         .header("User-Agent", "gitmap-updater")
         .header("Accept", "application/vnd.github.v3+json")
-        .call()
-        .ok()?;
+        .call()?;
 
-    let body = response.into_body().read_to_string().ok()?;
-
-    let json: serde_json::Value = serde_json::from_str(&body).ok()?;
-
-    let tag = json["tag_name"].as_str()?;
-    let remote_version = tag.strip_prefix('v').unwrap_or(tag);
-
-    if !is_newer(remote_version, CURRENT_VERSION) {
-        return None;
-    }
-
-    // Find the .dmg asset
-    let assets = json["assets"].as_array()?;
-    let asset = assets.iter().find(|a| {
-        a["name"]
-            .as_str()
-            .map(|n| n.ends_with("-macos-universal.dmg"))
-            .unwrap_or(false)
-    })?;
-
-    let download_url = asset["browser_download_url"].as_str()?;
-
-    Some(UpdateInfo {
-        version: remote_version.to_string(),
-        download_url: download_url.to_string(),
-    })
+    let body = response.into_body().read_to_string()?;
+    newer_release(&body, CURRENT_VERSION)
 }
 
-/// Whether `remote` is a later semantic version than `current`.
-/// An unparseable version is never treated as newer.
-fn is_newer(remote: &str, current: &str) -> bool {
-    match (Version::parse(remote), Version::parse(current)) {
-        (Ok(remote), Ok(current)) => remote > current,
-        _ => false,
+/// Read a GitHub release response, returning it if later than `current`.
+fn newer_release(body: &str, current: &str) -> Result<Option<UpdateInfo>, Box<dyn Error>> {
+    let json: serde_json::Value = serde_json::from_str(body)?;
+
+    let tag = json["tag_name"].as_str().ok_or("release has no tag")?;
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    if Version::parse(version)? <= Version::parse(current)? {
+        return Ok(None);
     }
+
+    let download_url = json["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|asset| {
+            asset["name"]
+                .as_str()
+                .is_some_and(|name| name.ends_with("-macos-universal.dmg"))
+        })
+        .and_then(|asset| asset["browser_download_url"].as_str())
+        .ok_or("release has no DMG")?;
+
+    Ok(Some(UpdateInfo {
+        version: version.to_string(),
+        download_url: download_url.to_string(),
+    }))
 }
 
 /// Download the update DMG and replace the installed app.
@@ -201,13 +199,37 @@ fn run(command: &mut Command) -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
 
+    fn release(version: &str, asset: &str) -> String {
+        serde_json::json!({
+            "tag_name": version,
+            "assets": [{ "name": asset, "browser_download_url": "https://example.com/dmg" }],
+        })
+        .to_string()
+    }
+
     #[test]
     fn versions_compare_numerically() {
-        assert!(is_newer("0.10.0", "0.5.4"));
-        assert!(is_newer("0.5.10", "0.5.9"));
-        assert!(!is_newer("0.5.4", "0.5.4"));
-        assert!(!is_newer("0.5.4", "0.10.0"));
-        assert!(!is_newer("nightly", "0.5.4"));
+        let offered = |remote: &str, current: &str| {
+            newer_release(&release(remote, "GitMap-macos-universal.dmg"), current)
+                .unwrap()
+                .map(|info| info.version)
+        };
+        assert_eq!(offered("v0.10.0", "0.5.4").as_deref(), Some("0.10.0"));
+        assert_eq!(offered("v0.5.10", "0.5.9").as_deref(), Some("0.5.10"));
+        assert_eq!(offered("v0.5.4", "0.5.4"), None);
+        assert_eq!(offered("v0.5.4", "0.10.0"), None);
+    }
+
+    #[test]
+    fn unusable_responses_are_errors_not_up_to_date() {
+        for body in [
+            String::new(),
+            r#"{"message": "API rate limit exceeded"}"#.to_string(),
+            release("nightly", "GitMap-macos-universal.dmg"),
+            release("v0.6.0", "GitMap.zip"),
+        ] {
+            assert!(newer_release(&body, "0.5.4").is_err(), "{body}");
+        }
     }
 
     fn make_app(path: &Path, contents: &str) {

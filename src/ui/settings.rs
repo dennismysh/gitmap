@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::heatmap::parse_hex;
+use crate::scanner::GitIdentity;
 use crate::updater::UpdateInfo;
 use eframe::egui;
 use std::path::PathBuf;
@@ -10,7 +11,7 @@ pub enum UpdateCheckStatus {
     Checking,
     UpToDate,
     Available { version: String, download_url: String },
-    Error,
+    Error(String),
 }
 
 pub struct SettingsState {
@@ -76,6 +77,15 @@ const PRESET_COLORS: [(&str, &str); 5] = [
     ("Pink", "#ec4899"),
 ];
 
+fn identity_text(identity: &GitIdentity) -> String {
+    match (identity.name.as_str(), identity.email.as_str()) {
+        ("", "") => "Not set: git has no name or email".to_string(),
+        (name, "") => name.to_string(),
+        ("", email) => email.to_string(),
+        (name, email) => format!("{name} <{email}>"),
+    }
+}
+
 pub fn draw_settings(ui: &mut egui::Ui, config: &mut Config, state: &mut SettingsState) {
     // Wrap entire settings in a vertical scroll area
     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -86,12 +96,13 @@ pub fn draw_settings(ui: &mut egui::Ui, config: &mut Config, state: &mut Setting
         ui.label(egui::RichText::new("Git Identity").strong().size(14.0));
         ui.add_space(4.0);
 
-        let identity_text = config
-            .tracked_repos
-            .first()
-            .and_then(|p| crate::scanner::detect_identity(p).ok())
-            .map(|id| format!("{} <{}>", id.name, id.email))
-            .unwrap_or_else(|| "No repos tracked yet".to_string());
+        let identity_text = match config.tracked_repos.first() {
+            Some(repo) => match crate::scanner::detect_identity(repo) {
+                Ok(id) => identity_text(&id),
+                Err(_) => format!("Could not read {}", repo.display()),
+            },
+            None => "No repos tracked yet".to_string(),
+        };
         ui.label(
             egui::RichText::new(identity_text)
                 .size(12.0)
@@ -403,11 +414,12 @@ pub fn draw_settings(ui: &mut egui::Ui, config: &mut Config, state: &mut Setting
                 let ctx = ui.ctx().clone();
                 std::thread::spawn(move || {
                     let status = match crate::updater::check_for_update() {
-                        Some(info) => UpdateCheckStatus::Available {
+                        Ok(Some(info)) => UpdateCheckStatus::Available {
                             version: info.version,
                             download_url: info.download_url,
                         },
-                        None => UpdateCheckStatus::UpToDate,
+                        Ok(None) => UpdateCheckStatus::UpToDate,
+                        Err(e) => UpdateCheckStatus::Error(e.to_string()),
                     };
                     if let Ok(mut guard) = result.lock() {
                         *guard = Some(status);
@@ -444,12 +456,13 @@ pub fn draw_settings(ui: &mut egui::Ui, config: &mut Config, state: &mut Setting
                         });
                     }
                 }
-                Some(UpdateCheckStatus::Error) => {
+                Some(UpdateCheckStatus::Error(reason)) => {
                     ui.label(
                         egui::RichText::new("Check failed")
                             .size(12.0)
                             .color(egui::Color32::from_rgb(248, 81, 73)),
-                    );
+                    )
+                    .on_hover_text(reason);
                 }
                 None => {}
             }

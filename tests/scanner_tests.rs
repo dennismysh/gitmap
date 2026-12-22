@@ -78,3 +78,45 @@ fn test_detect_git_identity() {
     assert_eq!(identity.name, "Test User");
     assert_eq!(identity.email, "test@example.com");
 }
+
+#[test]
+fn test_partly_set_identity_matches_only_on_what_is_set() {
+    let repo = create_test_repo();
+    // An author with no name, as some tools create
+    let output = Command::new("git")
+        .args(["-c", "user.name=x", "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "nameless"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    let raw = Command::new("git")
+        .args(["cat-file", "commit", String::from_utf8(output.stdout).unwrap().trim()])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    let nameless = String::from_utf8(raw.stdout)
+        .unwrap()
+        .replace("author x <test@example.com>", "author  <other@example.com>");
+    let file = repo.path().join("commit-object");
+    std::fs::write(&file, nameless).unwrap();
+    let hash = Command::new("git")
+        .args(["hash-object", "-t", "commit", "-w", "--literally", "commit-object"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    let hash = String::from_utf8(hash.stdout).unwrap();
+    let status = Command::new("git")
+        .args(["update-ref", "HEAD", hash.trim()])
+        .current_dir(repo.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let count = |name: &str, email: &str| {
+        let identity = GitIdentity { name: name.into(), email: email.into() };
+        let stats = scan_repo(repo.path(), &identity).unwrap();
+        stats.values().map(|s| s.commits).sum::<u32>()
+    };
+    assert_eq!(count("", "test@example.com"), 2);
+    assert_eq!(count("Test User", ""), 2);
+    assert_eq!(count("", ""), 0);
+}

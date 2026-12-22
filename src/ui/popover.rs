@@ -35,6 +35,8 @@ pub struct GitMapApp {
     /// Stats changed since history.json was last saved
     history_changed: bool,
     hovered_info: Option<String>,
+    /// Shown until dismissed, if the saved config could not be loaded
+    pub config_warning: Option<String>,
     /// The view last drawn, to scroll to today when it changes. None when the
     /// popover has just been opened.
     drawn_view: Option<(ViewMode, i32, TimeRange)>,
@@ -105,7 +107,7 @@ impl GitMapApp {
         // Check for updates in background
         let (update_tx, update_rx) = mpsc::channel();
         std::thread::spawn(move || {
-            if let Some(info) = crate::updater::check_for_update() {
+            if let Ok(Some(info)) = crate::updater::check_for_update() {
                 let _ = update_tx.send(info);
             }
         });
@@ -119,6 +121,7 @@ impl GitMapApp {
             scanning: false,
             history_changed: false,
             hovered_info: None,
+            config_warning: None,
             drawn_view: None,
             show_settings: false,
             settings_state,
@@ -357,6 +360,40 @@ impl GitMapApp {
                     });
             });
         });
+    }
+
+    /// Problems the user needs to know about.
+    fn draw_warnings(&mut self, ui: &mut egui::Ui) {
+        let warning = |text: String| {
+            egui::RichText::new(text)
+                .size(11.0)
+                .color(egui::Color32::from_rgb(210, 153, 34))
+        };
+
+        let mut dismissed = false;
+        if let Some(ref message) = self.config_warning {
+            ui.label(warning(message.clone()));
+            dismissed = ui.small_button("Dismiss").clicked();
+            ui.add_space(4.0);
+        }
+        if dismissed {
+            self.config_warning = None;
+        }
+
+        let missing = self.store.repos_without_identity().len();
+        if missing > 0 {
+            let total = self.config.tracked_repos.len();
+            ui.label(warning(format!(
+                "Git has no name or email set for {missing} of {total} repos, so your commits \
+                 there can't be found. In Terminal, run this with the email you commit with:"
+            )));
+            ui.label(
+                egui::RichText::new("git config --global user.email \"you@example.com\"")
+                    .monospace()
+                    .size(11.0),
+            );
+            ui.add_space(4.0);
+        }
     }
 
     /// The weeks shown in the current view, one per column.
@@ -712,7 +749,7 @@ impl eframe::App for GitMapApp {
             let (tx, rx) = mpsc::channel();
             self.update_rx = Some(rx);
             std::thread::spawn(move || {
-                if let Some(info) = crate::updater::check_for_update() {
+                if let Ok(Some(info)) = crate::updater::check_for_update() {
                     let _ = tx.send(info);
                 }
             });
@@ -740,6 +777,11 @@ impl eframe::App for GitMapApp {
                         // Always open on the present, including after New Year
                         self.config.selected_year = chrono::Local::now().year();
                         self.drawn_view = None;
+
+                        // Git config isn't watched, so check if it's been set since
+                        for repo in self.store.repos_without_identity() {
+                            self.scan_worker.scan(&repo);
+                        }
 
                         // Position under the tray icon
                         // tray-icon gives physical pixels, egui expects logical points
@@ -835,6 +877,7 @@ impl eframe::App for GitMapApp {
             } else {
                 self.draw_header(ui);
                 ui.add_space(12.0);
+                self.draw_warnings(ui);
 
                 let mut scroll_area = egui::ScrollArea::horizontal();
                 if let Some(offset) = self.scroll_offset_for_new_view(ui.available_width()) {
