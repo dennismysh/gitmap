@@ -101,7 +101,7 @@ fn test_rewritten_history_and_branch_switches() {
     commit(&repo, DAY1, "b");
     update(&mut store, &repo);
 
-    git(&repo, DAY2, &["commit", "--amend", "-m", "amended"]);
+    git(&repo, DAY2, &["commit", "--amend", "--reset-author", "-m", "amended"]);
     update(&mut store, &repo);
     assert_eq!((commits_on(&store, 1), commits_on(&store, 2)), (1, 1));
 
@@ -129,7 +129,7 @@ fn test_full_rescan_when_old_head_is_gone_or_identity_changes() {
     commit(&repo, DAY1, "b");
     update(&mut store, &repo);
 
-    git(&repo, DAY2, &["commit", "--amend", "-m", "amended"]);
+    git(&repo, DAY2, &["commit", "--amend", "--reset-author", "-m", "amended"]);
     git(&repo, DAY2, &["reflog", "expire", "--expire=now", "--all"]);
     git(&repo, DAY2, &["gc", "--prune=now"]);
     update(&mut store, &repo);

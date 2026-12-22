@@ -134,7 +134,9 @@ fn collect_stats(
         let oid = oid_result?;
         let commit = repo.find_commit(oid)?;
 
-        let git_time = commit.time();
+        // Author date, like GitHub: the commit date moves on rebase or amend.
+        let author = commit.author();
+        let git_time = author.when();
         let timestamp = git_time.seconds();
         let offset_minutes = git_time.offset_minutes();
         let offset = chrono::FixedOffset::east_opt(offset_minutes * 60)
@@ -143,7 +145,6 @@ fn collect_stats(
             .map(|dt| dt.with_timezone(&offset).date_naive())
             .unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
 
-        let author = commit.author();
         let author_name = author.name().unwrap_or("");
         let author_email = author.email().unwrap_or("");
 

@@ -51,6 +51,27 @@ fn test_commit_date_uses_author_timezone() {
 }
 
 #[test]
+fn test_rebased_commit_keeps_its_author_date() {
+    let repo = create_repo_with_dated_commit("2026-01-05 12:00:00", "+0000");
+    // Rewrite it as a later rebase or amend would: new commit date, same author date
+    let output = Command::new("git")
+        .args(["commit", "--amend", "--no-edit"])
+        .env("GIT_COMMITTER_DATE", "2026-06-01 12:00:00 +0000")
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let identity = GitIdentity {
+        name: "Test User".to_string(),
+        email: "test@example.com".to_string(),
+    };
+    let stats = scan_repo(repo.path(), &identity).unwrap();
+    let dates: Vec<_> = stats.keys().copied().collect();
+    assert_eq!(dates, [NaiveDate::from_ymd_opt(2026, 1, 5).unwrap()]);
+}
+
+#[test]
 fn test_scan_filters_by_matching_identity_name_or_email() {
     let dir = TempDir::new().unwrap();
     let path = dir.path();
