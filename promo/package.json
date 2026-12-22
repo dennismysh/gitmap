@@ -1,0 +1,8 @@
+{
+  "name": "gitmap-promo",
+  "version": "1.0.0",
+  "dependencies": {
+    "three": "^0.170.0"
+  },
+  "type": "module"
+}
