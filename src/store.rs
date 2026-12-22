@@ -37,6 +37,17 @@ impl CommitStore {
         self.rebuild_totals();
     }
 
+    pub fn remove_repo(&mut self, path: &Path) {
+        self.repos.remove(path);
+        self.rebuild_totals();
+    }
+
+    /// Drop stats for repos that are not in `tracked`.
+    pub fn retain_repos(&mut self, tracked: &[PathBuf]) {
+        self.repos.retain(|path, _| tracked.contains(path));
+        self.rebuild_totals();
+    }
+
     fn rebuild_totals(&mut self) {
         self.totals.clear();
         for (date, stats) in self.repos.values().flat_map(|repo| &repo.days) {

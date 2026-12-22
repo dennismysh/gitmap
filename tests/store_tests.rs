@@ -173,3 +173,18 @@ fn test_watcher_reports_only_synced_repos() {
     std::thread::sleep(std::time::Duration::from_secs(1));
     assert_eq!(watcher.poll_changed_repos(), vec![a]);
 }
+
+#[test]
+fn test_removed_repos_leave_the_totals() {
+    let dir = tempfile::tempdir().unwrap();
+    let repos = ["a", "b", "c"].map(|name| init_repo(dir.path(), name));
+    let mut store = CommitStore::new();
+    for repo in &repos {
+        commit(repo, DAY1, "a");
+        update(&mut store, repo);
+    }
+    store.retain_repos(&repos[..2]);
+    assert_eq!(commits_on(&store, 1), 2);
+    store.remove_repo(&repos[0]);
+    assert_eq!(commits_on(&store, 1), 1);
+}

@@ -59,6 +59,7 @@ Background:
 | Module | Purpose |
 |--------|---------|
 | `scanner` | Scans git repos using libgit2, filters commits by user identity, collects diff stats |
+| `scan_worker` | Runs scans and watch-directory searches on a background thread so the UI stays responsive |
 | `store` | In-memory `HashMap<NaiveDate, DayStats>` with JSON persistence |
 | `heatmap` | Generates the date grid and maps values to color intensity levels |
 | `watcher` | Watches `.git` directories via FSEvents for real-time commit detection |
@@ -72,7 +73,7 @@ Background:
 ### Data Flow
 
 1. On launch, loads cached history from `~/Library/Application Support/gitmap/history.json`
-2. Scans all tracked repos for commits matching your git identity
+2. Scans all tracked repos in the background for commits matching your git identity
 3. Renders a heatmap grid — rows are days of the week, columns are weeks
 4. FSEvents watcher detects new commits and triggers incremental rescans
 5. Background thread checks GitHub for updates on launch and every 6 hours

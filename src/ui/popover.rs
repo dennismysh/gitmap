@@ -9,7 +9,7 @@ use crate::heatmap::{color_for_level, grid_dates, grid_dates_range, level_for_va
 use crate::scanner::{self, GitIdentity};
 use crate::store::CommitStore;
 use crate::ui::settings::{self, SettingsState};
-use crate::discovery::discover_repos;
+use crate::scan_worker::{ScanMessage, ScanWorker};
 use crate::discovery_watcher::DiscoveryWatcher;
 use crate::watcher::RepoWatcher;
 
@@ -25,6 +25,11 @@ pub struct GitMapApp {
     visible: bool,
     pub config: Config,
     pub store: CommitStore,
+    scan_worker: ScanWorker,
+    /// A full rescan is running
+    scanning: bool,
+    /// Stats changed since history.json was last saved
+    history_changed: bool,
     hovered_info: Option<String>,
     pub show_settings: bool,
     settings_state: SettingsState,
@@ -49,7 +54,7 @@ pub struct GitMapApp {
 }
 
 impl GitMapApp {
-    pub fn new(tray_rx: mpsc::Receiver<TrayMessage>, mut config: Config, store: CommitStore) -> Self {
+    pub fn new(tray_rx: mpsc::Receiver<TrayMessage>, config: Config, store: CommitStore) -> Self {
         let identity = config
             .tracked_repos
             .first()
@@ -59,18 +64,6 @@ impl GitMapApp {
         if let Some(ref mut w) = watcher {
             for repo in &config.tracked_repos {
                 let _ = w.watch_repo(repo);
-            }
-        }
-
-        // Startup discovery: scan all discover roots for new repos
-        for root in &config.auto_discover_roots {
-            let discovered = discover_repos(root);
-            for repo in discovered {
-                if !config.tracked_repos.contains(&repo)
-                    && !config.untracked_repos.contains(&repo)
-                {
-                    config.tracked_repos.push(repo);
-                }
             }
         }
 
@@ -115,6 +108,9 @@ impl GitMapApp {
             visible: false,
             config,
             store,
+            scan_worker: ScanWorker::new(),
+            scanning: false,
+            history_changed: false,
             hovered_info: None,
             show_settings: false,
             settings_state,
@@ -142,20 +138,23 @@ impl GitMapApp {
         self.tray_icon = Some(tray);
     }
 
-    pub fn initial_scan(&mut self) {
-        // Full rescan: start fresh to avoid double-counting
-        self.store = CommitStore::new();
-        for repo in self.config.tracked_repos.clone() {
-            self.rescan_repo(&repo);
-        }
+    /// Search watch directories and rescan every repo in the background.
+    /// Existing stats stay on screen until each repo's new ones arrive.
+    pub fn rescan_all(&mut self) {
+        self.store.retain_repos(&self.config.tracked_repos);
+        self.scan_worker.rescan_all(
+            self.config.tracked_repos.clone(),
+            self.config.auto_discover_roots.clone(),
+        );
+        self.scanning = true;
+        self.history_changed = true;
+
         // Update the display identity from first repo (for settings UI)
         self.identity = self
             .config
             .tracked_repos
             .first()
             .and_then(|p| scanner::detect_identity(p).ok());
-        let history_path = crate::config::data_dir().join("history.json");
-        let _ = self.store.save_to(&history_path);
 
         // Re-apply Finder icon if not default (handles auto-update resetting resource fork)
         if self.config.icon_color != crate::config::IconColor::Green {
@@ -163,18 +162,52 @@ impl GitMapApp {
         }
     }
 
-    /// Bring one repo's stats up to date. Returns whether they changed.
-    fn rescan_repo(&mut self, repo: &std::path::Path) -> bool {
-        // Detect identity per-repo to handle different user configs
-        let updated = scanner::detect_identity(repo)
-            .and_then(|identity| scanner::update_repo(repo, &identity, self.store.repo(repo)));
-        match updated {
-            Ok(Some(stats)) => {
-                self.store.set_repo(repo, stats);
-                true
+    /// Apply results from the scan worker.
+    fn poll_scan_worker(&mut self) {
+        while let Some(message) = self.scan_worker.try_recv() {
+            match message {
+                ScanMessage::Discovered { root, repos } => {
+                    // The directory may have been removed in settings meanwhile
+                    if self.config.auto_discover_roots.contains(&root) {
+                        for repo in repos {
+                            self.track_discovered(repo);
+                        }
+                    }
+                }
+                ScanMessage::Scanned { repo, stats } => {
+                    if !self.config.tracked_repos.contains(&repo) {
+                        continue;
+                    }
+                    match stats {
+                        Some(stats) => self.store.set_repo(&repo, stats),
+                        None => self.store.remove_repo(&repo),
+                    }
+                    self.history_changed = true;
+                }
+                ScanMessage::Idle => {
+                    self.scanning = false;
+                    if std::mem::take(&mut self.history_changed) {
+                        let history_path = crate::config::data_dir().join("history.json");
+                        let _ = self.store.save_to(&history_path);
+                    }
+                }
             }
-            _ => false,
         }
+    }
+
+    /// Track, watch and scan a discovered repo, unless it is already tracked
+    /// or the user removed it.
+    fn track_discovered(&mut self, repo: std::path::PathBuf) {
+        if self.config.tracked_repos.contains(&repo) || self.config.untracked_repos.contains(&repo)
+        {
+            return;
+        }
+        if let Some(ref mut w) = self.watcher {
+            let _ = w.watch_repo(&repo);
+        }
+        self.scan_worker.scan(&repo);
+        self.config.tracked_repos.push(repo);
+        let _ = self.config.save();
     }
 
     /// Download and install an update in the background.
@@ -528,38 +561,24 @@ impl eframe::App for GitMapApp {
             .map(|w| w.poll_changed_repos())
             .unwrap_or_default();
 
-        let mut stats_changed = false;
         for repo in &changed_repos {
             // A repo removed in settings is still watched until settings closes
             if self.config.tracked_repos.contains(repo) {
-                stats_changed |= self.rescan_repo(repo);
+                self.scan_worker.scan(repo);
             }
-        }
-        if stats_changed {
-            let history_path = crate::config::data_dir().join("history.json");
-            let _ = self.store.save_to(&history_path);
         }
 
         // Poll discovery watcher for new repos
-        if let Some(ref mut dw) = self.discovery_watcher {
-            let new_repos = dw.poll_new_repos();
-            for repo in new_repos {
-                if !self.config.tracked_repos.contains(&repo)
-                    && !self.config.untracked_repos.contains(&repo)
-                {
-                    self.config.tracked_repos.push(repo.clone());
-                    // Start watching the new repo's .git
-                    if let Some(ref mut w) = self.watcher {
-                        let _ = w.watch_repo(&repo);
-                    }
-                    // Scan the new repo
-                    self.rescan_repo(&repo);
-                    let _ = self.config.save();
-                    let history_path = crate::config::data_dir().join("history.json");
-                    let _ = self.store.save_to(&history_path);
-                }
-            }
+        let new_repos = self
+            .discovery_watcher
+            .as_mut()
+            .map(|dw| dw.poll_new_repos())
+            .unwrap_or_default();
+        for repo in new_repos {
+            self.track_discovered(repo);
         }
+
+        self.poll_scan_worker();
 
         // Check for binary update (auto-relaunch)
         if let Some(ref rx) = self.binary_watcher_rx {
@@ -741,20 +760,7 @@ impl eframe::App for GitMapApp {
                         }
                     }
 
-                    // Re-discover repos from all roots
-                    for root in &self.config.auto_discover_roots {
-                        let discovered = discover_repos(root);
-                        for repo in discovered {
-                            if !self.config.tracked_repos.contains(&repo)
-                                && !self.config.untracked_repos.contains(&repo)
-                            {
-                                self.config.tracked_repos.push(repo);
-                            }
-                        }
-                    }
-
-                    // Rescan
-                    self.initial_scan();
+                    self.rescan_all();
                 }
                 ui.add_space(8.0);
                 settings::draw_settings(ui, &mut self.config, &mut self.settings_state);
@@ -810,6 +816,13 @@ impl eframe::App for GitMapApp {
                             .size(11.0)
                             .color(egui::Color32::from_rgb(100, 110, 120)),
                     );
+                    if self.scanning {
+                        ui.label(
+                            egui::RichText::new("Scanning...")
+                                .size(11.0)
+                                .color(egui::Color32::from_rgb(100, 110, 120)),
+                        );
+                    }
                 });
 
                 self.draw_stats(ui);
