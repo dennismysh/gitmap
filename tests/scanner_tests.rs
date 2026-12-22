@@ -29,7 +29,7 @@ fn test_scan_repo_finds_commits() {
         email: "test@example.com".to_string(),
     };
 
-    let stats = scan_repo(repo_dir.path(), &identity, None).unwrap();
+    let stats = scan_repo(repo_dir.path(), &identity).unwrap();
     assert!(!stats.is_empty(), "Should find at least one day with commits");
 
     let total_commits: u32 = stats.values().map(|s| s.commits).sum();
@@ -44,7 +44,7 @@ fn test_scan_repo_filters_by_author() {
         email: "wrong@example.com".to_string(),
     };
 
-    let stats = scan_repo(repo_dir.path(), &wrong_identity, None).unwrap();
+    let stats = scan_repo(repo_dir.path(), &wrong_identity).unwrap();
     assert!(stats.is_empty(), "Should find no commits for wrong author");
 }
 
@@ -56,7 +56,7 @@ fn test_scan_repo_counts_line_changes() {
         email: "test@example.com".to_string(),
     };
 
-    let stats = scan_repo(repo_dir.path(), &identity, None).unwrap();
+    let stats = scan_repo(repo_dir.path(), &identity).unwrap();
     let total_insertions: u32 = stats.values().map(|s| s.insertions).sum();
     assert!(total_insertions > 0, "Should have some insertions");
 }

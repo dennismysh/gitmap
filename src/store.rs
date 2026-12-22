@@ -1,49 +1,50 @@
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::scanner::DayStats;
+use crate::scanner::{DayStats, RepoStats};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Commit stats per repo, with a combined view across all of them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CommitStore {
-    stats: HashMap<NaiveDate, DayStats>,
-}
-
-impl Default for CommitStore {
-    fn default() -> Self {
-        Self::new()
-    }
+    repos: HashMap<PathBuf, RepoStats>,
+    /// Sum of all `repos`, rebuilt whenever they change.
+    #[serde(skip)]
+    totals: HashMap<NaiveDate, DayStats>,
 }
 
 impl CommitStore {
     pub fn new() -> Self {
-        Self {
-            stats: HashMap::new(),
-        }
+        Self::default()
     }
 
     pub fn stats(&self) -> &HashMap<NaiveDate, DayStats> {
-        &self.stats
+        &self.totals
     }
 
     pub fn get(&self, date: NaiveDate) -> Option<&DayStats> {
-        self.stats.get(&date)
+        self.totals.get(&date)
     }
 
-    pub fn merge(&mut self, new_stats: HashMap<NaiveDate, DayStats>) {
-        for (date, new) in new_stats {
-            let entry = self.stats.entry(date).or_insert(DayStats {
-                commits: 0,
-                insertions: 0,
-                deletions: 0,
-            });
-            *entry = entry.merge(&new);
+    pub fn repo(&self, path: &Path) -> Option<&RepoStats> {
+        self.repos.get(path)
+    }
+
+    /// Set a repo's stats, replacing whatever was stored for it before.
+    pub fn set_repo(&mut self, path: &Path, stats: RepoStats) {
+        self.repos.insert(path.to_path_buf(), stats);
+        self.rebuild_totals();
+    }
+
+    fn rebuild_totals(&mut self) {
+        self.totals.clear();
+        for (date, stats) in self.repos.values().flat_map(|repo| &repo.days) {
+            self.totals
+                .entry(*date)
+                .and_modify(|day| *day = day.merge(stats))
+                .or_insert_with(|| stats.clone());
         }
-    }
-
-    pub fn most_recent_date(&self) -> Option<NaiveDate> {
-        self.stats.keys().max().copied()
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
@@ -56,7 +57,9 @@ impl CommitStore {
 
     pub fn load_from(path: &Path) -> std::io::Result<Self> {
         let contents = std::fs::read_to_string(path)?;
-        serde_json::from_str(&contents)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        let mut store: Self = serde_json::from_str(&contents)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        store.rebuild_totals();
+        Ok(store)
     }
 }

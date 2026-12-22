@@ -1,5 +1,5 @@
 use chrono::Datelike;
-use gitmap::heatmap::{color_for_level, grid_dates, level_for_value};
+use gitmap::heatmap::{color_for_level, grid_dates, level_for_value, parse_hex};
 
 #[test]
 fn test_grid_dates_for_year() {
@@ -35,4 +35,19 @@ fn test_color_for_level_returns_5_levels() {
         let color = color_for_level(level, base);
         assert_eq!(color.len(), 4);
     }
+}
+
+#[test]
+fn test_parse_hex_accepts_only_six_hex_digits() {
+    assert_eq!(parse_hex("#39d353"), Some([0x39, 0xd3, 0x53]));
+    assert_eq!(parse_hex("39D353"), Some([0x39, 0xd3, 0x53]));
+    // "#aéaé" is 7 bytes long, so it used to pass the length check and then panic
+    for bad in ["", "#", "#fff", "#zzzzzz", "#+1+1+1", "#aéaé", "##39d353"] {
+        assert_eq!(parse_hex(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn test_invalid_accent_falls_back_to_default() {
+    assert_eq!(color_for_level(4, "#aéaé"), color_for_level(4, "#39d353"));
 }

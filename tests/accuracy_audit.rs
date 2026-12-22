@@ -87,7 +87,7 @@ fn audit_scanner_accuracy() {
             }
         };
 
-        let gitmap_stats = match scanner::scan_repo(repo_path, &identity, None) {
+        let gitmap_stats = match scanner::scan_repo(repo_path, &identity) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("  SKIP {}: scan_repo failed: {}", repo_name, e);

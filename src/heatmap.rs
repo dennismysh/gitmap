@@ -66,19 +66,24 @@ pub fn level_for_value(value: u32, max_value: u32) -> u8 {
     }
 }
 
+const DEFAULT_ACCENT: [u8; 3] = [0x39, 0xd3, 0x53];
+
 /// Parse a hex color string like "#39d353" into [r, g, b].
-fn parse_hex(hex: &str) -> [u8; 3] {
-    let hex = hex.trim_start_matches('#');
-    let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(0);
-    let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(0);
-    let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(0);
-    [r, g, b]
+/// Returns None unless it is exactly six hex digits after an optional '#'.
+pub fn parse_hex(hex: &str) -> Option<[u8; 3]> {
+    let digits = hex.strip_prefix('#').unwrap_or(hex);
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(digits, 16).ok()?;
+    Some([(value >> 16) as u8, (value >> 8) as u8, value as u8])
 }
 
 /// Return an RGBA color [r, g, b, a] for a given level (0-4) and base accent color.
 /// Level 0 = dark background, levels 1-4 = increasing intensity of the accent color.
+/// An invalid accent color falls back to the default green.
 pub fn color_for_level(level: u8, accent_hex: &str) -> [u8; 4] {
-    let [r, g, b] = parse_hex(accent_hex);
+    let [r, g, b] = parse_hex(accent_hex).unwrap_or(DEFAULT_ACCENT);
 
     match level {
         0 => [22, 27, 34, 255],

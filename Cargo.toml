@@ -25,6 +25,7 @@ rfd = "0.15"
 walkdir = "2"
 dirs = "6"
 ureq = "3"
+semver = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
