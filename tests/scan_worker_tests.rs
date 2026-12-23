@@ -50,7 +50,7 @@ fn test_rescan_then_live_updates() {
     let (a, b) = (init_repo(dir.path(), "a"), init_repo(dir.path(), "b"));
     let worker = ScanWorker::new();
 
-    worker.rescan_all(vec![a.clone(), b.clone()], vec![]);
+    worker.rescan_all(vec![a.clone(), b.clone()], vec![], true);
     assert_eq!(results(&worker).0, [(a.clone(), Some(1)), (b, Some(1))]);
 
     commit(&a);
@@ -61,7 +61,7 @@ fn test_rescan_then_live_updates() {
     assert_eq!(results(&worker).0, [], "unchanged repo sends nothing");
 
     // A full rescan always reports, even for repos it already knew
-    worker.rescan_all(vec![a.clone()], vec![]);
+    worker.rescan_all(vec![a.clone()], vec![], true);
     assert_eq!(results(&worker).0, [(a, Some(2))]);
 }
 
@@ -70,13 +70,13 @@ fn test_unreadable_repo() {
     let dir = tempfile::tempdir().unwrap();
     let repo = init_repo(dir.path(), "a");
     let worker = ScanWorker::new();
-    worker.rescan_all(vec![repo.clone()], vec![]);
+    worker.rescan_all(vec![repo.clone()], vec![], true);
     results(&worker);
 
     std::fs::remove_dir_all(&repo).unwrap();
     worker.scan(&repo);
     assert_eq!(results(&worker).0, [], "keeps earlier stats");
-    worker.rescan_all(vec![repo.clone()], vec![]);
+    worker.rescan_all(vec![repo.clone()], vec![], true);
     assert_eq!(results(&worker).0, [(repo, None)]);
 }
 
@@ -85,7 +85,7 @@ fn test_rescan_all_discovers_repos() {
     let dir = tempfile::tempdir().unwrap();
     let repo = init_repo(dir.path(), "a");
     let worker = ScanWorker::new();
-    worker.rescan_all(vec![], vec![dir.path().to_path_buf()]);
+    worker.rescan_all(vec![], vec![dir.path().to_path_buf()], true);
     assert_eq!(results(&worker), (vec![], vec![repo]));
 }
 
@@ -95,7 +95,7 @@ fn test_new_rescan_replaces_queued_work() {
     let repos: Vec<_> = (0..20).map(|i| init_repo(dir.path(), &i.to_string())).collect();
     let worker = ScanWorker::new();
     for _ in 0..50 {
-        worker.rescan_all(repos.clone(), vec![]);
+        worker.rescan_all(repos.clone(), vec![], true);
     }
     let scanned = results(&worker).0;
     assert!(scanned.len() < 20 * 50, "redundant rescans were not skipped");

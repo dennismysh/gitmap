@@ -9,6 +9,7 @@ enum Request {
     RescanAll {
         repos: Vec<PathBuf>,
         discover_roots: Vec<PathBuf>,
+        all_branches: bool,
     },
     Scan(PathBuf),
 }
@@ -52,11 +53,17 @@ impl ScanWorker {
     }
 
     /// Search the watch directories and scan every repo from scratch,
-    /// replacing any work still queued.
-    pub fn rescan_all(&self, repos: Vec<PathBuf>, discover_roots: Vec<PathBuf>) {
+    /// replacing any work still queued. `all_branches` also applies to later scans.
+    pub fn rescan_all(
+        &self,
+        repos: Vec<PathBuf>,
+        discover_roots: Vec<PathBuf>,
+        all_branches: bool,
+    ) {
         let _ = self.tx.send(Request::RescanAll {
             repos,
             discover_roots,
+            all_branches,
         });
     }
 
@@ -76,19 +83,20 @@ fn run(requests: mpsc::Receiver<Request>, messages: mpsc::Sender<ScanMessage>) {
     // The stats last sent for each repo, which later scans build on
     let mut known: HashMap<PathBuf, RepoStats> = HashMap::new();
     let mut queue: VecDeque<Job> = VecDeque::new();
+    let mut all_branches = true;
 
     loop {
         // Wait for work, then take in everything requested so far before each
         // job, so a full rescan can replace jobs that are now redundant.
         if queue.is_empty() {
             match requests.recv() {
-                Ok(request) => enqueue(request, &mut queue, &mut known),
+                Ok(request) => enqueue(request, &mut queue, &mut known, &mut all_branches),
                 Err(_) => return,
             }
         }
         loop {
             match requests.try_recv() {
-                Ok(request) => enqueue(request, &mut queue, &mut known),
+                Ok(request) => enqueue(request, &mut queue, &mut known, &mut all_branches),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
@@ -99,7 +107,7 @@ fn run(requests: mpsc::Receiver<Request>, messages: mpsc::Sender<ScanMessage>) {
                 repos: discover_repos(&root),
                 root,
             }),
-            Some(Job::Scan(repo)) => scan(repo, &mut known),
+            Some(Job::Scan(repo)) => scan(repo, all_branches, &mut known),
             None => None,
         };
         if message.is_some_and(|m| messages.send(m).is_err()) {
@@ -115,12 +123,15 @@ fn enqueue(
     request: Request,
     queue: &mut VecDeque<Job>,
     known: &mut HashMap<PathBuf, RepoStats>,
+    all_branches: &mut bool,
 ) {
     match request {
         Request::RescanAll {
             repos,
             discover_roots,
+            all_branches: requested,
         } => {
+            *all_branches = requested;
             known.clear();
             queue.clear();
             queue.extend(discover_roots.into_iter().map(Job::Discover));
@@ -135,10 +146,14 @@ fn enqueue(
     }
 }
 
-fn scan(repo: PathBuf, known: &mut HashMap<PathBuf, RepoStats>) -> Option<ScanMessage> {
+fn scan(
+    repo: PathBuf,
+    all_branches: bool,
+    known: &mut HashMap<PathBuf, RepoStats>,
+) -> Option<ScanMessage> {
     // Detect identity per-repo to handle different user configs
     let result = scanner::detect_identity(&repo)
-        .and_then(|identity| scanner::update_repo(&repo, &identity, known.get(&repo)));
+        .and_then(|id| scanner::update_repo(&repo, &id, all_branches, known.get(&repo)));
     let stats = match result {
         Ok(Some(stats)) => {
             known.insert(repo.clone(), stats.clone());

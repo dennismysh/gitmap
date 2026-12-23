@@ -1,153 +1,164 @@
+//! Compares GitMap's counts with git's own.
+
 use chrono::NaiveDate;
-use gitmap::config::Config;
-use gitmap::scanner::{self, DayStats, GitIdentity};
-use std::collections::HashMap;
+use gitmap::config::{data_dir, Config};
+use gitmap::scanner::{detect_identity, scan_repo, GitIdentity};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
-/// Parse `git log` output into per-day stats matching scan_repo's structure.
-/// Uses: git log --author="name" --author="email" --format="COMMIT %H %ad" --date=short --numstat
-fn git_cli_stats(repo_path: &Path, identity: &GitIdentity) -> HashMap<NaiveDate, DayStats> {
-    let output = Command::new("git")
-        .args([
-            "log",
-            "--all",
-            &format!("--author={}", identity.name),
-            &format!("--author={}", identity.email),
-            "--format=COMMIT %H %ad",
-            "--date=short",
-            "--numstat",
-        ])
-        .current_dir(repo_path)
-        .output()
-        .expect("git log failed");
+/// (commits, insertions, deletions) per day
+type Days = BTreeMap<NaiveDate, (u32, u32, u32)>;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut stats: HashMap<NaiveDate, DayStats> = HashMap::new();
-    let mut current_date: Option<NaiveDate> = None;
+fn gitmap_days(repo: &Path, identity: &GitIdentity, all_branches: bool) -> Days {
+    scan_repo(repo, identity, all_branches)
+        .unwrap()
+        .into_iter()
+        .map(|(date, s)| (date, (s.commits, s.insertions, s.deletions)))
+        .collect()
+}
 
-    for line in stdout.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("COMMIT ") {
-            // Format: "COMMIT <hash> <YYYY-MM-DD>"
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() >= 2 {
-                if let Ok(date) = NaiveDate::parse_from_str(parts[1], "%Y-%m-%d") {
-                    current_date = Some(date);
-                    let entry = stats.entry(date).or_insert(DayStats {
-                        commits: 0,
-                        insertions: 0,
-                        deletions: 0,
-                    });
-                    entry.commits += 1;
+/// The same counts from `git log`. Like GitMap, it shows no line changes for
+/// merges (git's default) or initial commits (log.showRoot).
+fn git_days(repo: &Path, identity: &GitIdentity, all_branches: bool) -> Days {
+    let mut command = Command::new("git");
+    command.current_dir(repo).args([
+        "-c",
+        "log.showRoot=false",
+        "log",
+        "--format=COMMIT%x09%ad%x09%an%x09%ae",
+        "--date=short",
+        "--numstat",
+        "-M",
+        "--no-ext-diff",
+        "--no-textconv",
+        "HEAD",
+    ]);
+    if all_branches {
+        command.arg("--branches");
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let mut days = Days::new();
+    let mut current = None;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        match fields[..] {
+            ["COMMIT", date, name, email] => {
+                let mine = (!identity.name.is_empty() && name == identity.name)
+                    || (!identity.email.is_empty() && email == identity.email);
+                current = mine.then(|| date.parse::<NaiveDate>().unwrap());
+                if let Some(date) = current {
+                    days.entry(date).or_default().0 += 1;
                 }
             }
-        } else if let Some(date) = current_date {
-            // numstat line: "<insertions>\t<deletions>\t<filename>"
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() >= 2 {
-                let ins: u32 = parts[0].parse().unwrap_or(0); // "-" for binary
-                let del: u32 = parts[1].parse().unwrap_or(0);
-                if let Some(entry) = stats.get_mut(&date) {
-                    entry.insertions += ins;
-                    entry.deletions += del;
+            [insertions, deletions, _] => {
+                if let Some(date) = current {
+                    let day = days.entry(date).or_default();
+                    // "-" for binary files
+                    day.1 += insertions.parse().unwrap_or(0);
+                    day.2 += deletions.parse().unwrap_or(0);
                 }
             }
+            _ => {}
         }
     }
+    days
+}
 
-    stats
+fn git(repo: &Path, author: &str, date: &str, args: &[&str]) {
+    let output = Command::new("git")
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_AUTHOR_NAME", author)
+        .env("GIT_AUTHOR_EMAIL", format!("{author}@example.com"))
+        .env("GIT_COMMITTER_NAME", "committer")
+        .env("GIT_COMMITTER_EMAIL", "committer@example.com")
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", "2026-06-01T00:00:00Z")
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+}
+
+fn commit_file(repo: &Path, author: &str, date: &str, file: &str, contents: &[u8]) {
+    std::fs::write(repo.join(file), contents).unwrap();
+    git(repo, author, date, &["add", "-A"]);
+    git(repo, author, date, &["commit", "-m", file]);
 }
 
 #[test]
-fn audit_scanner_accuracy() {
-    let config = Config::load_from(&gitmap::config::data_dir().join("config.json"))
-        .unwrap_or_default();
+fn test_counts_match_git() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let me = GitIdentity {
+        name: "me".to_string(),
+        email: "me@example.com".to_string(),
+    };
+    let lines = |n: usize| (0..n).map(|i| format!("line {i}\n")).collect::<String>();
 
-    if config.tracked_repos.is_empty() {
-        eprintln!("No tracked repos configured — skipping audit");
-        return;
+    git(repo, "me", "2026-01-01T12:00:00Z", &["init", "-b", "main"]);
+    commit_file(repo, "me", "2026-01-01T12:00:00Z", "a.txt", lines(40).as_bytes());
+    // Just before midnight where it was written, the next day in UTC
+    commit_file(repo, "me", "2026-01-02T23:30:00-0800", "a.txt", lines(35).as_bytes());
+    commit_file(repo, "me", "2026-01-03T12:00:00Z", "image.bin", b"\0\x01\x02");
+    commit_file(repo, "someone", "2026-01-03T12:00:00Z", "theirs.txt", b"x\n");
+    // Contains my name, but isn't me
+    commit_file(repo, "someone", "2026-01-03T13:00:00Z", "me.txt", b"x\n");
+    commit_file(repo, "me2", "2026-01-03T14:00:00Z", "me2.txt", b"x\n");
+
+    // Rename with an edit
+    std::fs::rename(repo.join("a.txt"), repo.join("b.txt")).unwrap();
+    commit_file(repo, "me", "2026-01-04T12:00:00Z", "b.txt", lines(37).as_bytes());
+
+    let day = "2026-01-05T12:00:00Z";
+    git(repo, "me", day, &["checkout", "-b", "merged"]);
+    commit_file(repo, "me", day, "c.txt", lines(3).as_bytes());
+    git(repo, "me", day, &["checkout", "main"]);
+    commit_file(repo, "me", day, "d.txt", lines(4).as_bytes());
+    git(repo, "me", day, &["merge", "--no-ff", "-m", "merge", "merged"]);
+
+    let day = "2026-01-06T12:00:00Z";
+    git(repo, "me", day, &["checkout", "-b", "unmerged"]);
+    commit_file(repo, "me", day, "e.txt", lines(5).as_bytes());
+    git(repo, "me", day, &["checkout", "main"]);
+
+    for all_branches in [true, false] {
+        let expected = git_days(repo, &me, all_branches);
+        assert_eq!(expected.len(), if all_branches { 6 } else { 5 });
+        assert_eq!(gitmap_days(repo, &me, all_branches), expected);
     }
+}
 
-    let mut total_discrepancies = 0;
+/// Checks your own tracked repos. Run with:
+/// cargo test --test accuracy_audit -- --ignored --nocapture
+#[test]
+#[ignore = "reads the repos tracked by GitMap on this computer"]
+fn audit_tracked_repos() {
+    let config = Config::load_from(&data_dir().join("config.json")).unwrap();
+    assert!(!config.tracked_repos.is_empty(), "no repos tracked");
 
-    for repo_path in &config.tracked_repos {
-        let repo_name = repo_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| repo_path.display().to_string());
-
-        let identity = match scanner::detect_identity(repo_path) {
-            Ok(id) => id,
-            Err(e) => {
-                eprintln!("  SKIP {}: failed to detect identity: {}", repo_name, e);
-                continue;
-            }
+    let mut wrong = 0;
+    for repo in &config.tracked_repos {
+        let Ok(identity) = detect_identity(repo) else {
+            println!("{}: skipped, could not be read", repo.display());
+            continue;
         };
-
-        let gitmap_stats = match scanner::scan_repo(repo_path, &identity) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("  SKIP {}: scan_repo failed: {}", repo_name, e);
-                continue;
-            }
-        };
-
-        let cli_stats = git_cli_stats(repo_path, &identity);
-
-        // Collect all dates from both sources
-        let mut all_dates: Vec<NaiveDate> = gitmap_stats
-            .keys()
-            .chain(cli_stats.keys())
-            .copied()
-            .collect();
-        all_dates.sort();
-        all_dates.dedup();
-
-        let mut repo_discrepancies = 0;
-
-        eprintln!("\n=== {} ({}) ===", repo_name, repo_path.display());
-        eprintln!("  Identity: {} <{}>", identity.name, identity.email);
-        eprintln!(
-            "  gitmap total days: {}, git CLI total days: {}",
-            gitmap_stats.len(),
-            cli_stats.len()
-        );
-
-        for date in &all_dates {
-            let gm = gitmap_stats.get(date);
-            let cli = cli_stats.get(date);
-
-            let (gm_commits, gm_ins, gm_del) = gm
-                .map(|s| (s.commits, s.insertions, s.deletions))
-                .unwrap_or((0, 0, 0));
-            let (cli_commits, cli_ins, cli_del) = cli
-                .map(|s| (s.commits, s.insertions, s.deletions))
-                .unwrap_or((0, 0, 0));
-
-            if gm_commits != cli_commits || gm_ins != cli_ins || gm_del != cli_del {
-                repo_discrepancies += 1;
-                eprintln!(
-                    "  MISMATCH {}: gitmap({} commits, +{} -{}) vs cli({} commits, +{} -{})",
-                    date, gm_commits, gm_ins, gm_del, cli_commits, cli_ins, cli_del
-                );
+        if scan_repo(repo, &identity, true).is_err() {
+            println!("{}: skipped, no commits", repo.display());
+            continue;
+        }
+        let ours = gitmap_days(repo, &identity, true);
+        let gits = git_days(repo, &identity, true);
+        println!("{}: {} days", repo.display(), gits.len());
+        for date in ours.keys().chain(gits.keys()).collect::<std::collections::BTreeSet<_>>() {
+            if ours.get(date) != gits.get(date) {
+                wrong += 1;
+                println!("  {date}: GitMap {:?}, git {:?}", ours.get(date), gits.get(date));
             }
         }
-
-        if repo_discrepancies == 0 {
-            eprintln!("  ALL MATCH ({} days compared)", all_dates.len());
-        } else {
-            eprintln!(
-                "  {} discrepancies out of {} days",
-                repo_discrepancies,
-                all_dates.len()
-            );
-        }
-        total_discrepancies += repo_discrepancies;
     }
-
-    eprintln!("\n=== SUMMARY: {} total discrepancies ===", total_discrepancies);
+    assert_eq!(wrong, 0, "days that differ from git, as (commits, insertions, deletions)");
 }

@@ -1,5 +1,5 @@
 use chrono::NaiveDate;
-use git2::{Oid, Repository};
+use git2::{BranchType, Oid, Repository};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -25,7 +25,9 @@ impl DayStats {
 /// scan can apply only the difference.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoStats {
-    head: String,
+    /// The commits history was counted from (empty in files from before 0.5.7)
+    #[serde(default)]
+    tips: Vec<String>,
     pub identity: GitIdentity,
     pub days: HashMap<NaiveDate, DayStats>,
 }
@@ -58,7 +60,31 @@ pub fn detect_identity(repo_path: &Path) -> Result<GitIdentity, git2::Error> {
     Ok(GitIdentity { name, email })
 }
 
-/// Bring a repo's stats up to date with its current HEAD.
+/// The commits to count history from: HEAD, and if `all_branches` is set every
+/// local branch too. Sorted, without duplicates.
+fn find_tips(repo: &Repository, all_branches: bool) -> Result<Vec<Oid>, git2::Error> {
+    let head = repo.head().and_then(|head| head.peel_to_commit());
+    let mut tips = Vec::new();
+    if all_branches {
+        for branch in repo.branches(Some(BranchType::Local))? {
+            // Skip a broken branch rather than losing the whole repo
+            if let Ok(commit) = branch.and_then(|(b, _)| b.get().peel_to_commit()) {
+                tips.push(commit.id());
+            }
+        }
+    }
+    match head {
+        Ok(commit) => tips.push(commit.id()),
+        // HEAD can be a branch with no commits yet while others have some
+        Err(e) if tips.is_empty() => return Err(e),
+        Err(_) => {}
+    }
+    tips.sort();
+    tips.dedup();
+    Ok(tips)
+}
+
+/// Bring a repo's stats up to date with its current branches.
 ///
 /// Returns `None` if nothing changed since `previous`. Otherwise only commits
 /// that became reachable or unreachable since then are visited, so the result
@@ -66,38 +92,44 @@ pub fn detect_identity(repo_path: &Path) -> Result<GitIdentity, git2::Error> {
 pub fn update_repo(
     repo_path: &Path,
     identity: &GitIdentity,
+    all_branches: bool,
     previous: Option<&RepoStats>,
 ) -> Result<Option<RepoStats>, git2::Error> {
     let repo = Repository::open(repo_path)?;
-    let head = repo.head()?.peel_to_commit()?.id();
+    let tips = find_tips(&repo, all_branches)?;
+    let tip_ids: Vec<String> = tips.iter().map(Oid::to_string).collect();
 
     let previous = previous.filter(|p| p.identity == *identity);
-    if previous.is_some_and(|p| p.head == head.to_string()) {
+    if previous.is_some_and(|p| p.tips == tip_ids) {
         return Ok(None);
     }
 
-    // The old HEAD may have been garbage collected; fall back to a full scan.
-    let days = match previous.and_then(|p| apply_head_change(&repo, identity, p, head).ok()) {
+    // An old tip may have been garbage collected; fall back to a full scan.
+    let days = match previous.and_then(|p| apply_tip_changes(&repo, identity, p, &tips).ok()) {
         Some(days) => days,
-        None => collect_stats(&repo, identity, head, None)?,
+        None => collect_stats(&repo, identity, &tips, &[])?,
     };
 
     Ok(Some(RepoStats {
-        head: head.to_string(),
+        tips: tip_ids,
         identity: identity.clone(),
         days,
     }))
 }
 
-fn apply_head_change(
+fn apply_tip_changes(
     repo: &Repository,
     identity: &GitIdentity,
     previous: &RepoStats,
-    head: Oid,
+    tips: &[Oid],
 ) -> Result<HashMap<NaiveDate, DayStats>, git2::Error> {
-    let old_head = Oid::from_str(&previous.head)?;
-    let added = collect_stats(repo, identity, head, Some(old_head))?;
-    let removed = collect_stats(repo, identity, old_head, Some(head))?;
+    let old_tips = previous
+        .tips
+        .iter()
+        .map(|id| Oid::from_str(id))
+        .collect::<Result<Vec<_>, _>>()?;
+    let added = collect_stats(repo, identity, tips, &old_tips)?;
+    let removed = collect_stats(repo, identity, &old_tips, tips)?;
 
     let mut days = previous.days.clone();
     for (date, stats) in added {
@@ -119,26 +151,30 @@ fn apply_head_change(
 /// Scan a git repository's full history and return daily commit stats.
 ///
 /// Commits are filtered to only those matching the given identity (by name or email).
+/// A commit on several branches counts once.
 pub fn scan_repo(
     repo_path: &Path,
     identity: &GitIdentity,
+    all_branches: bool,
 ) -> Result<HashMap<NaiveDate, DayStats>, git2::Error> {
     let repo = Repository::open(repo_path)?;
-    let head = repo.head()?.peel_to_commit()?.id();
-    collect_stats(&repo, identity, head, None)
+    let tips = find_tips(&repo, all_branches)?;
+    collect_stats(&repo, identity, &tips, &[])
 }
 
-/// Collect stats for commits reachable from `from` but not from `hide`.
+/// Collect stats for commits reachable from any of `from` but none of `hide`.
 fn collect_stats(
     repo: &Repository,
     identity: &GitIdentity,
-    from: Oid,
-    hide: Option<Oid>,
+    from: &[Oid],
+    hide: &[Oid],
 ) -> Result<HashMap<NaiveDate, DayStats>, git2::Error> {
     let mut revwalk = repo.revwalk()?;
-    revwalk.push(from)?;
-    if let Some(hide) = hide {
-        revwalk.hide(hide)?;
+    for tip in from {
+        revwalk.push(*tip)?;
+    }
+    for tip in hide {
+        revwalk.hide(*tip)?;
     }
 
     let mut stats: HashMap<NaiveDate, DayStats> = HashMap::new();

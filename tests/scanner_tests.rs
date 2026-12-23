@@ -29,7 +29,7 @@ fn test_scan_repo_finds_commits() {
         email: "test@example.com".to_string(),
     };
 
-    let stats = scan_repo(repo_dir.path(), &identity).unwrap();
+    let stats = scan_repo(repo_dir.path(), &identity, false).unwrap();
     assert!(!stats.is_empty(), "Should find at least one day with commits");
 
     let total_commits: u32 = stats.values().map(|s| s.commits).sum();
@@ -44,7 +44,7 @@ fn test_scan_repo_filters_by_author() {
         email: "wrong@example.com".to_string(),
     };
 
-    let stats = scan_repo(repo_dir.path(), &wrong_identity).unwrap();
+    let stats = scan_repo(repo_dir.path(), &wrong_identity, false).unwrap();
     assert!(stats.is_empty(), "Should find no commits for wrong author");
 }
 
@@ -56,7 +56,7 @@ fn test_scan_repo_counts_line_changes() {
         email: "test@example.com".to_string(),
     };
 
-    let stats = scan_repo(repo_dir.path(), &identity).unwrap();
+    let stats = scan_repo(repo_dir.path(), &identity, false).unwrap();
     let total_insertions: u32 = stats.values().map(|s| s.insertions).sum();
     assert!(total_insertions > 0, "Should have some insertions");
 }
@@ -113,7 +113,7 @@ fn test_partly_set_identity_matches_only_on_what_is_set() {
 
     let count = |name: &str, email: &str| {
         let identity = GitIdentity { name: name.into(), email: email.into() };
-        let stats = scan_repo(repo.path(), &identity).unwrap();
+        let stats = scan_repo(repo.path(), &identity, false).unwrap();
         stats.values().map(|s| s.commits).sum::<u32>()
     };
     assert_eq!(count("", "test@example.com"), 2);

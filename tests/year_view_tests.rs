@@ -104,3 +104,26 @@ fn test_does_not_fight_manual_scrolling() {
     reopen(&mut harness);
     assert!(today_is_visible(&mut harness), "reopening returns to today");
 }
+
+#[test]
+fn test_colors_scale_to_the_busiest_day_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    // Far busier than today, but outside this year's view
+    let long_ago = format!("{}-06-15T12:00:00Z", this_year() - 2);
+    for _ in 0..10 {
+        let status = std::process::Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "old"])
+            .env("GIT_AUTHOR_DATE", &long_ago)
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let mut harness = Harness::open();
+    harness.app.config.tracked_repos.push(repo);
+    harness.app.rescan_all();
+    harness.run_until("repo scanned", |app| commits(app) == 11);
+    // Fails if today's cell isn't drawn in full color
+    assert!(today_is_visible(&mut harness));
+}

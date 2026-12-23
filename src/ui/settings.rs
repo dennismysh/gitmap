@@ -86,7 +86,13 @@ fn identity_text(identity: &GitIdentity) -> String {
     }
 }
 
-pub fn draw_settings(ui: &mut egui::Ui, config: &mut Config, state: &mut SettingsState) {
+pub fn draw_settings(
+    ui: &mut egui::Ui,
+    config: &mut Config,
+    state: &mut SettingsState,
+    installing_update: bool,
+    install_error: Option<&str>,
+) {
     // Wrap entire settings in a vertical scroll area
     egui::ScrollArea::vertical().show(ui, |ui| {
         ui.heading("Settings");
@@ -235,6 +241,10 @@ pub fn draw_settings(ui: &mut egui::Ui, config: &mut Config, state: &mut Setting
                 ctx.request_repaint();
             });
         }
+
+        ui.add_space(4.0);
+        ui.checkbox(&mut config.count_all_branches, "Count all local branches")
+            .on_hover_text("When off, only the checked-out branch of each repo is counted");
 
         // --- Untracked Repos (removed repos available to re-add) ---
         if !config.untracked_repos.is_empty() {
@@ -408,7 +418,7 @@ pub fn draw_settings(ui: &mut egui::Ui, config: &mut Config, state: &mut Setting
         ui.horizontal(|ui| {
             let checking = matches!(state.update_check_status, Some(UpdateCheckStatus::Checking));
             let button = egui::Button::new("Check for Updates");
-            if ui.add_enabled(!checking, button).clicked() {
+            if ui.add_enabled(!checking && !installing_update, button).clicked() {
                 state.update_check_status = Some(UpdateCheckStatus::Checking);
                 let result = Arc::clone(&state.update_check_result);
                 let ctx = ui.ctx().clone();
@@ -426,6 +436,15 @@ pub fn draw_settings(ui: &mut egui::Ui, config: &mut Config, state: &mut Setting
                     }
                     ctx.request_repaint();
                 });
+            }
+
+            if installing_update {
+                ui.label(
+                    egui::RichText::new("Updating...")
+                        .size(12.0)
+                        .color(egui::Color32::from_rgb(139, 148, 158)),
+                );
+                return;
             }
 
             match &state.update_check_status {
@@ -449,7 +468,16 @@ pub fn draw_settings(ui: &mut egui::Ui, config: &mut Config, state: &mut Setting
                             .size(12.0)
                             .color(egui::Color32::from_rgb(88, 166, 255)),
                     );
-                    if ui.small_button("Update").clicked() {
+                    if let Some(reason) = install_error {
+                        ui.label(
+                            egui::RichText::new("Update failed")
+                                .size(12.0)
+                                .color(egui::Color32::from_rgb(248, 81, 73)),
+                        )
+                        .on_hover_text(reason);
+                    }
+                    let label = if install_error.is_some() { "Retry" } else { "Update" };
+                    if ui.small_button(label).clicked() {
                         state.update_triggered = Some(UpdateInfo {
                             version: version.clone(),
                             download_url: download_url.clone(),

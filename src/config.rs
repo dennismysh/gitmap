@@ -144,6 +144,8 @@ pub struct Config {
     pub icon_color: IconColor,
     #[serde(default)]
     pub colored_tray_icon: bool,
+    /// Count commits on every local branch, not just the checked-out one
+    pub count_all_branches: bool,
 }
 
 impl Default for Config {
@@ -161,6 +163,7 @@ impl Default for Config {
             untracked_repos: Vec::new(),
             icon_color: IconColor::default(),
             colored_tray_icon: false,
+            count_all_branches: true,
         }
     }
 }

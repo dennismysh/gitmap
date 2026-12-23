@@ -16,6 +16,8 @@ pub struct Harness {
     tray: mpsc::Sender<TrayMessage>,
     ctx: egui::Context,
     pub focused: bool,
+    /// Window height, normally the real one
+    pub height: f32,
     /// Input for the next frame
     pub events: Vec<egui::Event>,
 }
@@ -38,6 +40,7 @@ impl Harness {
             tray,
             ctx: egui::Context::default(),
             focused: true,
+            height: 370.0,
             events: Vec::new(),
         };
         harness.click_tray_icon();
@@ -63,7 +66,7 @@ impl Harness {
         let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(420.0, 370.0),
+                egui::vec2(420.0, self.height),
             )),
             events: std::mem::take(&mut self.events),
             ..Default::default()
@@ -118,7 +121,7 @@ pub fn commits(app: &GitMapApp) -> u32 {
     app.store.stats().values().map(|day| day.commits).sum()
 }
 
-fn git(repo: &Path, args: &[&str]) {
+pub fn git(repo: &Path, args: &[&str]) {
     let output = Command::new("git")
         .args(["-c", "commit.gpgsign=false"])
         .args(args)
