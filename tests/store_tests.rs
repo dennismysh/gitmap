@@ -36,13 +36,18 @@ fn commit(repo: &Path, date: &str, file: &str) {
     git(repo, date, &["commit", "-m", file]);
 }
 
-/// Update the store the way the app does, and check it against a full scan.
+/// Update the store with the checked-out branch only.
 fn update(store: &mut CommitStore, repo: &Path) {
+    update_branches(store, repo, false);
+}
+
+/// Update the store the way the app does, and check it against a full scan.
+fn update_branches(store: &mut CommitStore, repo: &Path, all_branches: bool) {
     let identity = detect_identity(repo).unwrap();
-    if let Some(stats) = update_repo(repo, &identity, store.repo(repo)).unwrap() {
+    if let Some(stats) = update_repo(repo, &identity, all_branches, store.repo(repo)).unwrap() {
         store.set_repo(repo, stats);
     }
-    let full = scan_repo(repo, &identity).unwrap();
+    let full = scan_repo(repo, &identity, all_branches).unwrap();
     assert_eq!(
         format!("{:?}", sorted(&store.repo(repo).unwrap().days)),
         format!("{:?}", sorted(&full)),
@@ -187,4 +192,54 @@ fn test_removed_repos_leave_the_totals() {
     assert_eq!(commits_on(&store, 1), 2);
     store.remove_repo(&repos[0]);
     assert_eq!(commits_on(&store, 1), 1);
+}
+
+#[test]
+fn test_all_local_branches_are_counted_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path(), "a");
+    let mut store = CommitStore::new();
+    let mut check = |day1: u32, day2: u32, what: &str| {
+        update_branches(&mut store, &repo, true);
+        assert_eq!((commits_on(&store, 1), commits_on(&store, 2)), (day1, day2), "{what}");
+    };
+
+    commit(&repo, DAY1, "shared");
+    git(&repo, DAY2, &["checkout", "-b", "feature"]);
+    commit(&repo, DAY2, "f1");
+    commit(&repo, DAY2, "f2");
+    check(1, 2, "on the feature branch");
+
+    git(&repo, DAY2, &["checkout", "main"]);
+    check(1, 2, "switching away keeps the work");
+
+    commit(&repo, DAY1, "m1");
+    check(2, 2, "both branches moved on");
+
+    git(&repo, DAY2, &["merge", "--no-ff", "-m", "merge", "feature"]);
+    check(2, 3, "merging adds only the merge commit");
+
+    git(&repo, DAY2, &["branch", "-d", "feature"]);
+    check(2, 3, "deleting a merged branch changes nothing");
+
+    git(&repo, DAY2, &["checkout", "-b", "abandoned"]);
+    commit(&repo, DAY2, "x");
+    git(&repo, DAY2, &["checkout", "main"]);
+    check(2, 4, "unmerged branch");
+    git(&repo, DAY2, &["branch", "-D", "abandoned"]);
+    check(2, 3, "deleting an unmerged branch removes its commits");
+
+    git(&repo, DAY2, &["checkout", "--detach"]);
+    commit(&repo, DAY2, "detached");
+    check(2, 4, "detached HEAD");
+    git(&repo, DAY2, &["checkout", "main"]);
+    check(2, 3, "left detached HEAD");
+
+    git(&repo, DAY2, &["checkout", "--orphan", "empty"]);
+    check(2, 3, "current branch has no commits yet");
+
+    // The option for the checked-out branch only
+    git(&repo, DAY2, &["checkout", "-f", "-B", "old", "main~1"]);
+    update(&mut store, &repo);
+    assert_eq!((commits_on(&store, 1), commits_on(&store, 2)), (2, 0));
 }

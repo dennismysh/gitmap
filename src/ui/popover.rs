@@ -56,7 +56,8 @@ pub struct GitMapApp {
     update_in_progress: bool,
     /// The update being installed, and where its result will arrive
     install: Option<(crate::updater::UpdateInfo, mpsc::Receiver<Result<(), String>>)>,
-    update_failed: bool,
+    /// Why the last install failed
+    update_failed: Option<String>,
     last_update_check: std::time::Instant,
     discovery_watcher: Option<DiscoveryWatcher>,
     tray_icon: Option<tray_icon::TrayIcon>,
@@ -138,7 +139,7 @@ impl GitMapApp {
             available_update: None,
             update_in_progress: false,
             install: None,
-            update_failed: false,
+            update_failed: None,
             last_update_check: std::time::Instant::now(),
             discovery_watcher,
             tray_icon: None,
@@ -185,6 +186,7 @@ impl GitMapApp {
         self.scan_worker.rescan_all(
             self.config.tracked_repos.clone(),
             self.config.auto_discover_roots.clone(),
+            self.config.count_all_branches,
         );
         self.scanning = true;
         self.history_changed = true;
@@ -256,7 +258,7 @@ impl GitMapApp {
             return;
         }
         self.update_in_progress = true;
-        self.update_failed = false;
+        self.update_failed = None;
         let url = info.download_url.clone();
         let (tx, rx) = mpsc::channel();
         self.install = Some((info, rx));
@@ -290,7 +292,7 @@ impl GitMapApp {
             Err(e) => {
                 eprintln!("Update to v{} failed: {}", info.version, e);
                 self.update_in_progress = false;
-                self.update_failed = true;
+                self.update_failed = Some(e);
                 self.binary_changed_at = None;
                 self.available_update = Some(info);
             }
@@ -437,10 +439,11 @@ impl GitMapApp {
         let cell_spacing = CELL_SPACING;
         let label_width = LABEL_WIDTH;
 
-        let max_value = self
-            .store
-            .stats()
-            .values()
+        // Scale colors to the busiest day shown, not the busiest ever
+        let max_value = weeks
+            .iter()
+            .flatten()
+            .filter_map(|date| self.store.get(*date))
             .map(|s| match self.config.data_mode {
                 DataMode::Commits => s.commits,
                 DataMode::LinesChanged => s.insertions + s.deletions,
@@ -856,7 +859,13 @@ impl eframe::App for GitMapApp {
                     self.close_settings();
                 }
                 ui.add_space(8.0);
-                settings::draw_settings(ui, &mut self.config, &mut self.settings_state);
+                settings::draw_settings(
+                    ui,
+                    &mut self.config,
+                    &mut self.settings_state,
+                    self.update_in_progress,
+                    self.update_failed.as_deref(),
+                );
 
                 if self.settings_state.icon_changed {
                     self.settings_state.icon_changed = false;
@@ -872,6 +881,8 @@ impl eframe::App for GitMapApp {
                 }
 
                 if let Some(info) = self.settings_state.update_triggered.take() {
+                    // Keep showing progress in the main view after leaving settings
+                    self.available_update = Some(info.clone());
                     self.start_update(info);
                 }
             } else {
@@ -942,14 +953,15 @@ impl eframe::App for GitMapApp {
                                     .color(egui::Color32::from_rgb(139, 148, 158)),
                             );
                         } else {
-                            if self.update_failed {
+                            if let Some(ref reason) = self.update_failed {
                                 ui.label(
                                     egui::RichText::new("Update failed")
                                         .size(12.0)
                                         .color(egui::Color32::from_rgb(248, 81, 73)),
-                                );
+                                )
+                                .on_hover_text(reason);
                             }
-                            let label = if self.update_failed { "Retry" } else { "Update" };
+                            let label = if self.update_failed.is_some() { "Retry" } else { "Update" };
                             if ui.small_button(label).clicked() {
                                 requested_update = Some(info.clone());
                             }

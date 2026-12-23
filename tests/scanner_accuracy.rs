@@ -40,7 +40,7 @@ fn test_commit_date_uses_author_timezone() {
         email: "test@example.com".to_string(),
     };
 
-    let stats = scan_repo(repo.path(), &identity).unwrap();
+    let stats = scan_repo(repo.path(), &identity, false).unwrap();
     let feb16 = NaiveDate::from_ymd_opt(2026, 2, 16).unwrap();
 
     assert!(
@@ -66,7 +66,7 @@ fn test_rebased_commit_keeps_its_author_date() {
         name: "Test User".to_string(),
         email: "test@example.com".to_string(),
     };
-    let stats = scan_repo(repo.path(), &identity).unwrap();
+    let stats = scan_repo(repo.path(), &identity, false).unwrap();
     let dates: Vec<_> = stats.keys().copied().collect();
     assert_eq!(dates, [NaiveDate::from_ymd_opt(2026, 1, 5).unwrap()]);
 }
@@ -89,7 +89,7 @@ fn test_scan_filters_by_matching_identity_name_or_email() {
         name: "Personal Name".to_string(),
         email: "personal@email.com".to_string(),
     };
-    let stats = scan_repo(path, &personal).unwrap();
+    let stats = scan_repo(path, &personal, false).unwrap();
     assert!(stats.is_empty(), "Personal identity should not match work commits");
 
     // Using identity with matching email should match
@@ -97,7 +97,7 @@ fn test_scan_filters_by_matching_identity_name_or_email() {
         name: "Different Name".to_string(),
         email: "work@company.com".to_string(),
     };
-    let stats = scan_repo(path, &email_match).unwrap();
+    let stats = scan_repo(path, &email_match, false).unwrap();
     assert!(!stats.is_empty(), "Matching email should find commits even with different name");
 }
 
@@ -138,7 +138,7 @@ fn test_exact_insertion_deletion_counts() {
         email: "test@example.com".to_string(),
     };
 
-    let stats = scan_repo(path, &identity).unwrap();
+    let stats = scan_repo(path, &identity, false).unwrap();
     let mar1 = NaiveDate::from_ymd_opt(2026, 3, 1).unwrap();
     let day = stats.get(&mar1).expect("Should have stats for Mar 1");
 
@@ -173,7 +173,7 @@ fn test_initial_commit_skips_line_stats() {
         email: "test@example.com".to_string(),
     };
 
-    let stats = scan_repo(path, &identity).unwrap();
+    let stats = scan_repo(path, &identity, false).unwrap();
     let apr1 = NaiveDate::from_ymd_opt(2026, 4, 1).unwrap();
     let day = stats.get(&apr1).expect("Should have stats for Apr 1");
 
@@ -229,7 +229,7 @@ fn test_merge_commit_uses_first_parent_diff() {
         email: "test@example.com".to_string(),
     };
 
-    let stats = scan_repo(path, &identity).unwrap();
+    let stats = scan_repo(path, &identity, false).unwrap();
     let may1 = NaiveDate::from_ymd_opt(2026, 5, 1).unwrap();
     let day = stats.get(&may1).expect("Should have stats for May 1");
 
