@@ -394,6 +394,18 @@ pub fn draw_settings(
 
         ui.add_space(12.0);
 
+        // --- Startup ---
+        ui.label(egui::RichText::new("Startup").strong().size(14.0));
+        ui.add_space(4.0);
+        ui.add_enabled(
+            crate::login_item::is_installed_app(),
+            egui::Checkbox::new(&mut config.open_at_login, "Open at login"),
+        )
+        .on_hover_text("Brings GitMap back after your computer restarts")
+        .on_disabled_hover_text("Move GitMap to the Applications folder to use this");
+
+        ui.add_space(12.0);
+
         // --- Updates ---
         ui.label(egui::RichText::new("Updates").strong().size(14.0));
         ui.add_space(4.0);
