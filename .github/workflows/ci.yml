@@ -25,26 +25,41 @@ jobs:
       - name: Test
         run: cargo test --locked --no-fail-fast
 
-      # launchd loads the agent at login, so loading it by hand stands in for a restart
-      - name: Check GitMap reopens at login
+      # A runner can't log out and in, so check what macOS has registered instead
+      - name: Check GitMap opens at login
         run: |
           APP=/Applications/GitMap.app
           AGENT="$HOME/Library/LaunchAgents/com.beanieandpen.gitmap.plist"
-          wait_for() { for _ in $(seq 30); do "$@" && return; sleep 1; done; echo "Timed out: $*"; return 1; }
+          CONFIG="$HOME/Library/Application Support/gitmap/config.json"
+          wait_for() { for _ in $(seq 30); do "$@" && return; sleep 1; done; echo "Timed out: $*"; sudo sfltool dumpbtm; return 1; }
           stopped() { ! pgrep -x gitmap >/dev/null; }
+          agent_gone() { ! test -e "$AGENT"; }
+          # Prints GitMap's own entry in the login items list, if it is enabled
+          login_item() {
+            sudo sfltool dumpbtm |
+              awk '/^ *#[0-9]+:/ { found = 0 } /^ *Name: +GitMap$/ { found = 1 } found' |
+              grep 'Disposition: *\[enabled'
+          }
+          no_login_item() { ! login_item; }
 
           cargo build --locked
-          mkdir -p "$APP/Contents/MacOS"
+          mkdir -p "$APP/Contents/MacOS" "$(dirname "$AGENT")" "$(dirname "$CONFIG")"
           cp target/debug/gitmap "$APP/Contents/MacOS/gitmap"
           cp resources/Info.plist "$APP/Contents/Info.plist"
+          codesign --force --sign - "$APP"
 
+          echo "Upgrading from v0.5.9 replaces its launch agent"
+          touch "$AGENT"
           open "$APP"
-          wait_for test -f "$AGENT"
+          wait_for agent_gone
+          touch "$AGENT" # v0.5.9 can put it back while quitting
+          wait_for agent_gone
+          wait_for login_item
           pkill -x gitmap
           wait_for stopped
 
-          launchctl bootstrap "gui/$(id -u)" "$AGENT"
-          wait_for pgrep -x gitmap
-          sleep 3
-          pgrep -x gitmap # still running after the agent's own job has ended
+          echo "Turning the option off removes the login item"
+          echo '{"open_at_login": false}' > "$CONFIG"
+          open "$APP"
+          wait_for no_login_item
           pkill -x gitmap
