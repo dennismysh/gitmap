@@ -12,6 +12,8 @@ enum Request {
         all_branches: bool,
     },
     Scan(PathBuf),
+    Rescan(PathBuf),
+    Discover(PathBuf),
 }
 
 #[derive(PartialEq)]
@@ -70,6 +72,16 @@ impl ScanWorker {
     /// Bring one repo up to date. Sends nothing back if it is unchanged.
     pub fn scan(&self, repo: &Path) {
         let _ = self.tx.send(Request::Scan(repo.to_path_buf()));
+    }
+
+    /// Scan one repo from scratch, so its stats are always sent back.
+    pub fn rescan(&self, repo: &Path) {
+        let _ = self.tx.send(Request::Rescan(repo.to_path_buf()));
+    }
+
+    /// Search one watch directory for repos.
+    pub fn discover(&self, root: &Path) {
+        let _ = self.tx.send(Request::Discover(root.to_path_buf()));
     }
 
     /// Take the next finished result, without waiting.
@@ -137,12 +149,18 @@ fn enqueue(
             queue.extend(discover_roots.into_iter().map(Job::Discover));
             queue.extend(repos.into_iter().map(Job::Scan));
         }
-        Request::Scan(repo) => {
-            let job = Job::Scan(repo);
-            if !queue.contains(&job) {
-                queue.push_back(job);
-            }
+        Request::Scan(repo) => add_job(queue, Job::Scan(repo)),
+        Request::Rescan(repo) => {
+            known.remove(&repo);
+            add_job(queue, Job::Scan(repo));
         }
+        Request::Discover(root) => add_job(queue, Job::Discover(root)),
+    }
+}
+
+fn add_job(queue: &mut VecDeque<Job>, job: Job) {
+    if !queue.contains(&job) {
+        queue.push_back(job);
     }
 }
 

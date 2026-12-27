@@ -52,9 +52,12 @@ impl CommitStore {
     }
 
     /// Drop stats for repos that are not in `tracked`.
-    pub fn retain_repos(&mut self, tracked: &[PathBuf]) {
+    /// Returns whether there were any.
+    pub fn retain_repos(&mut self, tracked: &[PathBuf]) -> bool {
+        let before = self.repos.len();
         self.repos.retain(|path, _| tracked.contains(path));
         self.rebuild_totals();
+        self.repos.len() != before
     }
 
     fn rebuild_totals(&mut self) {

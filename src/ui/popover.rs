@@ -1,12 +1,12 @@
 use chrono::Datelike;
 use eframe::egui;
 use notify::Watcher;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
 use crate::config::{Config, DataMode, TimeRange, ViewMode};
 use crate::heatmap::{color_for_level, grid_dates, grid_dates_range, level_for_value};
-use crate::scanner::{self, GitIdentity};
 use crate::store::CommitStore;
 use crate::ui::settings::{self, SettingsState};
 use crate::scan_worker::{ScanMessage, ScanWorker};
@@ -24,6 +24,13 @@ pub enum TrayMessage {
     UpdateIcon,
 }
 
+/// The settings that watchers and scans were last brought in line with.
+struct AppliedSettings {
+    tracked_repos: Vec<PathBuf>,
+    auto_discover_roots: Vec<PathBuf>,
+    count_all_branches: bool,
+}
+
 pub struct GitMapApp {
     tray_rx: mpsc::Receiver<TrayMessage>,
     visible: bool,
@@ -37,12 +44,14 @@ pub struct GitMapApp {
     hovered_info: Option<String>,
     /// Shown until dismissed, if settings could not be loaded or applied
     pub config_warning: Option<String>,
+    /// Why the last attempt to save the config failed
+    save_error: Option<String>,
     /// The view last drawn, to scroll to today when it changes. None when the
     /// popover has just been opened.
     drawn_view: Option<(ViewMode, i32, TimeRange)>,
     pub show_settings: bool,
     pub settings_state: SettingsState,
-    identity: Option<GitIdentity>,
+    applied: AppliedSettings,
     watcher: Option<RepoWatcher>,
     last_icon_rect: Option<tray_icon::Rect>,
     focus_lost_at: Option<std::time::Instant>,
@@ -65,11 +74,6 @@ pub struct GitMapApp {
 
 impl GitMapApp {
     pub fn new(tray_rx: mpsc::Receiver<TrayMessage>, config: Config, store: CommitStore) -> Self {
-        let identity = config
-            .tracked_repos
-            .first()
-            .and_then(|p| scanner::detect_identity(p).ok());
-
         let mut watcher = RepoWatcher::new().ok();
         if let Some(ref mut w) = watcher {
             for repo in &config.tracked_repos {
@@ -123,10 +127,16 @@ impl GitMapApp {
             history_changed: false,
             hovered_info: None,
             config_warning: None,
+            save_error: None,
             drawn_view: None,
             show_settings: false,
             settings_state,
-            identity,
+            // Nothing has been scanned yet
+            applied: AppliedSettings {
+                tracked_repos: Vec::new(),
+                auto_discover_roots: Vec::new(),
+                count_all_branches: true,
+            },
             watcher,
             last_icon_rect: None,
             focus_lost_at: None,
@@ -160,9 +170,20 @@ impl GitMapApp {
         }
     }
 
-    /// Save the config and make watchers and stats match it.
+    /// Save the config, or keep the reason it failed to show to the user.
+    fn save_config(&mut self) {
+        self.save_error = self.config.save().err().map(|e| e.to_string());
+    }
+
+    fn save_history(&mut self) {
+        self.history_changed = false;
+        let _ = self.store.save_to(&crate::config::data_dir().join("history.json"));
+    }
+
+    /// Save the config and make watchers and stats match it, scanning only
+    /// what changed.
     fn apply_settings(&mut self) {
-        let _ = self.config.save();
+        self.save_config();
         if let Some(warning) = crate::login_item::apply(&self.config) {
             self.config_warning = Some(warning);
         }
@@ -172,15 +193,49 @@ impl GitMapApp {
             w.sync(&self.config.tracked_repos);
         }
 
-        // Rebuild discovery watcher with current roots
-        self.discovery_watcher = DiscoveryWatcher::new().ok();
-        if let Some(ref mut dw) = self.discovery_watcher {
-            for root in &self.config.auto_discover_roots {
-                let _ = dw.watch_root(root);
+        let roots_changed = self.config.auto_discover_roots != self.applied.auto_discover_roots;
+        if roots_changed {
+            self.discovery_watcher = DiscoveryWatcher::new().ok();
+            if let Some(ref mut dw) = self.discovery_watcher {
+                for root in &self.config.auto_discover_roots {
+                    let _ = dw.watch_root(root);
+                }
             }
         }
 
-        self.rescan_all();
+        if self.config.count_all_branches != self.applied.count_all_branches {
+            self.rescan_all();
+            return;
+        }
+
+        for root in &self.config.auto_discover_roots {
+            if !self.applied.auto_discover_roots.contains(root) {
+                self.scan_worker.discover(root);
+                self.scanning = true;
+            }
+        }
+        for repo in &self.config.tracked_repos {
+            // A repo without stats could not be read before, but may be back
+            if !self.applied.tracked_repos.contains(repo) || self.store.repo(repo).is_none() {
+                self.scan_worker.rescan(repo);
+                self.scanning = true;
+            }
+        }
+        if self.store.retain_repos(&self.config.tracked_repos) {
+            self.history_changed = true;
+            if !self.scanning {
+                self.save_history();
+            }
+        }
+        self.mark_applied();
+    }
+
+    fn mark_applied(&mut self) {
+        self.applied = AppliedSettings {
+            tracked_repos: self.config.tracked_repos.clone(),
+            auto_discover_roots: self.config.auto_discover_roots.clone(),
+            count_all_branches: self.config.count_all_branches,
+        };
     }
 
     /// Search watch directories and rescan every repo in the background.
@@ -195,12 +250,7 @@ impl GitMapApp {
         self.scanning = true;
         self.history_changed = true;
 
-        // Update the display identity from first repo (for settings UI)
-        self.identity = self
-            .config
-            .tracked_repos
-            .first()
-            .and_then(|p| scanner::detect_identity(p).ok());
+        self.mark_applied();
 
         // Re-apply Finder icon if not default (handles auto-update resetting resource fork)
         if self.config.icon_color != crate::config::IconColor::Green {
@@ -218,10 +268,15 @@ impl GitMapApp {
                         for repo in repos {
                             self.track_discovered(repo);
                         }
+                    } else {
+                        // Search it again if it is added back
+                        self.applied.auto_discover_roots.retain(|r| *r != root);
                     }
                 }
                 ScanMessage::Scanned { repo, stats } => {
                     if !self.config.tracked_repos.contains(&repo) {
+                        // Scan it again if it is added back
+                        self.applied.tracked_repos.retain(|r| *r != repo);
                         continue;
                     }
                     match stats {
@@ -232,9 +287,8 @@ impl GitMapApp {
                 }
                 ScanMessage::Idle => {
                     self.scanning = false;
-                    if std::mem::take(&mut self.history_changed) {
-                        let history_path = crate::config::data_dir().join("history.json");
-                        let _ = self.store.save_to(&history_path);
+                    if self.history_changed {
+                        self.save_history();
                     }
                 }
             }
@@ -251,9 +305,10 @@ impl GitMapApp {
         if let Some(ref mut w) = self.watcher {
             let _ = w.watch_repo(&repo);
         }
-        self.scan_worker.scan(&repo);
+        self.scan_worker.rescan(&repo);
+        self.applied.tracked_repos.push(repo.clone());
         self.config.tracked_repos.push(repo);
-        let _ = self.config.save();
+        self.save_config();
     }
 
     /// Download and install an update in the background.
@@ -368,6 +423,24 @@ impl GitMapApp {
         });
     }
 
+    /// Say so if the config can't be saved, until it can.
+    fn draw_save_error(&mut self, ui: &mut egui::Ui) {
+        let Some(ref reason) = self.save_error else {
+            return;
+        };
+        ui.label(
+            egui::RichText::new(format!(
+                "Your settings can't be saved, so changes will be lost when GitMap quits: {reason}"
+            ))
+            .size(11.0)
+            .color(egui::Color32::from_rgb(210, 153, 34)),
+        );
+        if ui.small_button("Try again").clicked() {
+            self.save_config();
+        }
+        ui.add_space(4.0);
+    }
+
     /// Problems the user needs to know about.
     fn draw_warnings(&mut self, ui: &mut egui::Ui) {
         let warning = |text: String| {
@@ -385,6 +458,8 @@ impl GitMapApp {
         if dismissed {
             self.config_warning = None;
         }
+
+        self.draw_save_error(ui);
 
         let missing = self.store.repos_without_identity().len();
         if missing > 0 {
@@ -681,6 +756,9 @@ impl eframe::App for GitMapApp {
             // A repo removed in settings is still watched until settings closes
             if self.config.tracked_repos.contains(repo) {
                 self.scan_worker.scan(repo);
+            } else {
+                // Scan it again if it is added back
+                self.applied.tracked_repos.retain(|r| r != repo);
             }
         }
 
@@ -810,7 +888,7 @@ impl eframe::App for GitMapApp {
                     } else {
                         // Hide by moving off-screen
                         self.close_settings();
-                        let _ = self.config.save();
+                        self.save_config();
                         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
                             egui::pos2(-10000.0, -10000.0),
                         ));
@@ -841,7 +919,7 @@ impl eframe::App for GitMapApp {
                 self.visible = false;
                 self.close_settings();
                 self.focus_lost_at = None;
-                let _ = self.config.save();
+                self.save_config();
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
                     egui::pos2(-10000.0, -10000.0),
                 ));
@@ -865,6 +943,7 @@ impl eframe::App for GitMapApp {
                     self.close_settings();
                 }
                 ui.add_space(8.0);
+                self.draw_save_error(ui);
                 settings::draw_settings(
                     ui,
                     &mut self.config,
@@ -872,6 +951,11 @@ impl eframe::App for GitMapApp {
                     self.update_in_progress,
                     self.update_failed.as_deref(),
                 );
+
+                // The color field handles Escape itself while it is being edited
+                if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.close_settings();
+                }
 
                 if self.settings_state.icon_changed {
                     self.settings_state.icon_changed = false;

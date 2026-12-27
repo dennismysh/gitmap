@@ -99,3 +99,85 @@ fn test_update_started_in_settings_shows_progress_and_failure() {
     }
     assert!(harness.shows("Retry"));
 }
+
+/// Give a repo a commit count that only a new scan would correct.
+fn fake_commits(harness: &mut Harness, repo: &std::path::Path, count: u32) {
+    let mut stats = harness.app.store.repo(repo).unwrap().clone();
+    stats.days.values_mut().next().unwrap().commits = count;
+    harness.app.store.set_repo(repo, stats);
+}
+
+fn run_for_half_a_second(harness: &mut Harness) {
+    for _ in 0..50 {
+        harness.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn reopen_settings(harness: &mut Harness) {
+    harness.click_tray_icon();
+    harness.frame();
+    harness.app.show_settings = true;
+    harness.frame();
+}
+
+#[test]
+fn test_only_added_repos_are_scanned() {
+    let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = (init_repo(dir_a.path()), init_repo(dir_b.path()));
+    let mut harness = Harness::with_settings_open();
+    harness.app.config.tracked_repos.push(a.clone());
+    harness.click_tray_icon();
+    harness.run_until("first repo scanned", |app| commits(app) == 1);
+    run_for_half_a_second(&mut harness); // let file events from creating it pass
+    fake_commits(&mut harness, &a, 100);
+
+    reopen_settings(&mut harness);
+    harness.click_tray_icon();
+    run_for_half_a_second(&mut harness);
+    assert_eq!(commits(&harness.app), 100, "nothing changed, so nothing is scanned");
+
+    reopen_settings(&mut harness);
+    harness.app.config.tracked_repos.push(b);
+    harness.click_tray_icon();
+    harness.run_until("second repo scanned", |app| commits(app) == 101);
+}
+
+#[test]
+fn test_repo_removed_and_added_back_is_up_to_date() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    let mut harness = Harness::with_settings_open();
+    harness.app.config.tracked_repos.push(repo.clone());
+    harness.click_tray_icon();
+    harness.run_until("repo scanned", |app| commits(app) == 1);
+
+    // In one visit, with a commit made while it was off the list
+    reopen_settings(&mut harness);
+    harness.app.config.tracked_repos.clear();
+    commit(&repo);
+    run_for_half_a_second(&mut harness);
+    harness.app.config.tracked_repos.push(repo.clone());
+    harness.click_tray_icon();
+    harness.run_until("missed commit counted", |app| commits(app) == 2);
+
+    // Across two visits, with no change to the repo
+    reopen_settings(&mut harness);
+    harness.app.config.tracked_repos.clear();
+    harness.click_tray_icon();
+    harness.run_until("stats removed", |app| commits(app) == 0);
+    reopen_settings(&mut harness);
+    harness.app.config.tracked_repos.push(repo);
+    harness.click_tray_icon();
+    harness.run_until("repo is back", |app| commits(app) == 2);
+}
+
+#[test]
+fn test_added_watch_directory_is_searched() {
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(dir.path());
+    let mut harness = Harness::with_settings_open();
+    harness.app.config.auto_discover_roots.push(dir.path().into());
+    harness.click_tray_icon();
+    harness.run_until("repo found and scanned", |app| commits(app) == 1);
+}

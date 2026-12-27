@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{init_repo, Harness};
+use common::{git, init_repo, Harness};
 use eframe::egui;
 use std::path::PathBuf;
 
@@ -32,8 +32,12 @@ fn type_color(harness: &mut Harness, color: &str) {
 }
 
 fn press_enter(harness: &mut Harness) {
+    press(harness, egui::Key::Enter);
+}
+
+fn press(harness: &mut Harness, key: egui::Key) {
     harness.events = vec![egui::Event::Key {
-        key: egui::Key::Enter,
+        key,
         physical_key: None,
         pressed: true,
         repeat: false,
@@ -167,4 +171,131 @@ fn test_typed_color_is_kept_on_click_outside() {
     harness.focused = false;
     harness.run_until("settings closed", |app| !app.show_settings);
     assert_eq!(harness.app.config.accent_color, "#ff0000");
+}
+
+#[test]
+fn test_double_click_removes_only_one_repo() {
+    let mut harness = open_settings();
+    harness.app.config.tracked_repos = vec!["/x/one".into(), "/x/two".into(), "/x/three".into()];
+    harness.click_text("\u{d7}");
+    harness.click_text("\u{d7}");
+    assert_eq!(harness.app.config.tracked_repos.len(), 2);
+
+    // A separate click still works
+    for _ in 0..60 {
+        harness.frame();
+    }
+    harness.click_text("\u{d7}");
+    assert_eq!(harness.app.config.tracked_repos.len(), 1);
+}
+
+#[test]
+fn test_long_repo_lists_do_not_push_the_page_down() {
+    let mut harness = open_settings();
+    let repos = |kind: &str| (0..40).map(|i| format!("/{kind}/{i}").into()).collect();
+    harness.app.config.tracked_repos = repos("tracked");
+    harness.app.config.untracked_repos = repos("untracked");
+    harness.frame();
+    harness.frame();
+    let updates = harness.find_text("Updates").unwrap().y;
+    assert!(updates < 1000.0, "Updates is {updates} px down");
+}
+
+#[test]
+fn test_every_identity_in_use_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = open_settings();
+    for name in ["a", "b", "c"] {
+        let parent = dir.path().join(name);
+        std::fs::create_dir(&parent).unwrap();
+        harness.app.config.tracked_repos.push(init_repo(&parent));
+    }
+    let work = &harness.app.config.tracked_repos[2];
+    git(work, &["config", "user.email", "me@work.example"]);
+    assert!(harness.shows("Git Identities"));
+    assert!(harness.shows("Test User <test@example.com> (2 repos)"));
+    assert!(harness.shows("Test User <me@work.example> (1 repo)"));
+}
+
+#[test]
+fn test_removing_a_watch_directory_offers_to_untrack_its_repos() {
+    let mut harness = open_settings();
+    let config = &mut harness.app.config;
+    config.tracked_repos = vec!["/dev/one".into(), "/dev/work/two".into(), "/other/three".into()];
+    config.auto_discover_roots = vec!["/dev".into(), "/dev/work".into()];
+
+    harness.click_text("\u{d7}");
+    assert_eq!(harness.app.config.tracked_repos.len(), 3, "nothing is untracked unasked");
+    // two is still under a watched directory
+    assert!(harness.shows("Stopped watching dev. 1 repo from it is still tracked."));
+    harness.click_text("Untrack it too");
+    assert_eq!(harness.app.config.untracked_repos, [PathBuf::from("/dev/one")]);
+    assert!(!harness.shows("Stopped watching"));
+}
+
+#[test]
+fn test_escape_cancels_a_color_then_closes_settings() {
+    let mut harness = open_settings();
+    type_color(&mut harness, "#ff0000");
+    press(&mut harness, egui::Key::Escape);
+    assert!(harness.app.show_settings);
+    assert_eq!(harness.app.config.accent_color, "#39d353");
+    assert_eq!(harness.app.settings_state.hex_input, "#39d353");
+    harness.frame();
+    press(&mut harness, egui::Key::Escape);
+    assert!(!harness.app.show_settings);
+}
+
+#[test]
+fn test_every_control_has_a_name_for_screen_readers() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut config = gitmap::config::Config {
+        tracked_repos: vec!["/x/one".into()],
+        untracked_repos: vec!["/x/two".into()],
+        auto_discover_roots: vec!["/x".into()],
+        ..Default::default()
+    };
+    let mut state = gitmap::ui::settings::SettingsState::new(&config);
+    let mut draw = || {
+        let size = egui::vec2(420.0, 2000.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                gitmap::ui::settings::draw_settings(ui, &mut config, &mut state, false, None)
+            });
+        })
+    };
+    draw();
+    let nodes = draw().platform_output.accesskit_update.unwrap().nodes;
+    let controls: Vec<_> = nodes
+        .iter()
+        .map(|(_, node)| node)
+        .filter(|node| node.supports_action(egui::accesskit::Action::Focus))
+        .collect();
+    for node in &controls {
+        assert!(node.label().is_some() || !node.labelled_by().is_empty(), "unnamed: {node:?}");
+    }
+    let names: Vec<_> = controls.iter().filter_map(|node| node.label()).collect();
+    for name in ["Logo color: Lemon", "Accent color: Custom", "Untrack one", "Track two"] {
+        assert!(names.contains(&name), "{name} is not in {names:?}");
+    }
+}
+
+#[test]
+fn test_scroll_bars_do_not_cover_the_remove_buttons() {
+    let mut harness = Harness::with_settings_open(); // the real, small window
+    harness.app.config.auto_discover_roots = vec!["/x/watched".into()];
+    harness.frame();
+    let button = harness.find_text("\u{d7}").unwrap();
+    // Pointing near the edge is what makes the page's scroll bar grow
+    harness.events = vec![egui::Event::PointerMoved(button)];
+    for _ in 0..30 {
+        harness.frame();
+    }
+    harness.click_text("\u{d7}");
+    assert!(harness.app.config.auto_discover_roots.is_empty());
 }
