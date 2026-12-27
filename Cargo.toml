@@ -1,6 +1,6 @@
 [package]
 name = "gitmap"
-version = "0.5.11"
+version = "0.5.12"
 edition = "2021"
 license = "MIT"
 
@@ -15,7 +15,7 @@ path = "src/main.rs"
 [dependencies]
 eframe = "0.32"
 egui = "0.32"
-tray-icon = "0.21"
+tray-icon = "0.25.1"
 git2 = "0.20"
 notify = "8.2"
 serde = { version = "1", features = ["derive"] }
