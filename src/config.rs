@@ -146,6 +146,8 @@ pub struct Config {
     pub colored_tray_icon: bool,
     /// Count commits on every local branch, not just the checked-out one
     pub count_all_branches: bool,
+    /// Open GitMap when the user logs in, such as after a restart
+    pub open_at_login: bool,
 }
 
 impl Default for Config {
@@ -164,6 +166,7 @@ impl Default for Config {
             icon_color: IconColor::default(),
             colored_tray_icon: false,
             count_all_branches: true,
+            open_at_login: true,
         }
     }
 }

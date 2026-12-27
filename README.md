@@ -18,6 +18,7 @@ Built with Rust using egui/eframe for the UI and tray-icon for menu bar integrat
 - **Watch directories** — Auto-discover new repos in watched folders
 - **Real-time updates** — Watches `.git` directories for changes and rescans automatically
 - **Customizable colors** — 5 heatmap accent presets, custom hex, and 7 icon color themes
+- **Opens at login** — Comes back by itself after a restart (can be turned off in Settings)
 - **Auto-update** — Checks GitHub Releases for new versions, with optional silent auto-update
 - **Universal binary** — Runs natively on both Apple Silicon and Intel Macs
 
@@ -67,6 +68,7 @@ Background:
 | `discovery` | Recursively finds git repos under a given directory |
 | `discovery_watcher` | Watches parent directories via FSEvents to auto-discover new repos |
 | `icons` | Embeds icon PNGs, handles decode/resize for tray and Finder icons |
+| `login_item` | Installs a LaunchAgent that opens the app at login |
 | `updater` | Checks GitHub Releases API for updates, downloads and replaces the .app bundle |
 | `config` | Persists settings (tracked repos, colors, view mode, auto-update) as JSON |
 | `ui` | Popover window with heatmap rendering, settings panel, and update banner |

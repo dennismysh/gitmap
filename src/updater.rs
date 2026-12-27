@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-const INSTALLED_APP: &str = "/Applications/GitMap.app";
+pub const INSTALLED_APP: &str = "/Applications/GitMap.app";
 pub const INSTALLED_BINARY: &str = "/Applications/GitMap.app/Contents/MacOS/gitmap";
 const GITHUB_REPO: &str = "dennismysh/gitmap";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");

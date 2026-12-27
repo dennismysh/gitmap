@@ -72,7 +72,9 @@ fn main() -> eframe::Result<()> {
                 .unwrap();
 
             let mut app = GitMapApp::new(tray_rx, config, store);
-            app.config_warning = config_warning;
+            // Also refreshes the login item if a new version changes it
+            let login_warning = gitmap::login_item::apply(&app.config);
+            app.config_warning = config_warning.or(login_warning);
             app.set_tray_icon(tray);
             app.rescan_all();
             Ok(Box::new(app))

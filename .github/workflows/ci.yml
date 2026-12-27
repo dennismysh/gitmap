@@ -24,3 +24,27 @@ jobs:
 
       - name: Test
         run: cargo test --locked --no-fail-fast
+
+      # launchd loads the agent at login, so loading it by hand stands in for a restart
+      - name: Check GitMap reopens at login
+        run: |
+          APP=/Applications/GitMap.app
+          AGENT="$HOME/Library/LaunchAgents/com.beanieandpen.gitmap.plist"
+          wait_for() { for _ in $(seq 30); do "$@" && return; sleep 1; done; echo "Timed out: $*"; return 1; }
+          stopped() { ! pgrep -x gitmap >/dev/null; }
+
+          cargo build --locked
+          mkdir -p "$APP/Contents/MacOS"
+          cp target/debug/gitmap "$APP/Contents/MacOS/gitmap"
+          cp resources/Info.plist "$APP/Contents/Info.plist"
+
+          open "$APP"
+          wait_for test -f "$AGENT"
+          pkill -x gitmap
+          wait_for stopped
+
+          launchctl bootstrap "gui/$(id -u)" "$AGENT"
+          wait_for pgrep -x gitmap
+          sleep 3
+          pgrep -x gitmap # still running after the agent's own job has ended
+          pkill -x gitmap

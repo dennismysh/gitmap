@@ -35,7 +35,7 @@ pub struct GitMapApp {
     /// Stats changed since history.json was last saved
     history_changed: bool,
     hovered_info: Option<String>,
-    /// Shown until dismissed, if the saved config could not be loaded
+    /// Shown until dismissed, if settings could not be loaded or applied
     pub config_warning: Option<String>,
     /// The view last drawn, to scroll to today when it changes. None when the
     /// popover has just been opened.
@@ -162,6 +162,9 @@ impl GitMapApp {
     /// Save the config and make watchers and stats match it.
     fn apply_settings(&mut self) {
         let _ = self.config.save();
+        if let Some(warning) = crate::login_item::apply(&self.config) {
+            self.config_warning = Some(warning);
+        }
 
         // Watch added repos and stop watching removed ones
         if let Some(ref mut w) = self.watcher {
@@ -652,6 +655,8 @@ impl eframe::App for GitMapApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = self.config.save();
+        // Settings may still be open
+        let _ = crate::login_item::apply(&self.config);
         let history_path = crate::config::data_dir().join("history.json");
         let _ = self.store.save_to(&history_path);
     }
