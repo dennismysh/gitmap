@@ -99,6 +99,32 @@ impl Harness {
         self.visible_text().iter().any(|t| t.contains(text))
     }
 
+    /// Where text is drawn, whether or not it is scrolled into view.
+    pub fn find_text(&mut self, text: &str) -> Option<egui::Pos2> {
+        self.frame().shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(shape) if shape.galley.text() == text => {
+                Some(shape.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+    }
+
+    /// Click the first thing showing exactly this text.
+    pub fn click_text(&mut self, text: &str) {
+        let pos = self.find_text(text).unwrap_or_else(|| panic!("{text:?} is not shown"));
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for event in [egui::Event::PointerMoved(pos), button(true), button(false)] {
+            self.events.push(event);
+            self.frame();
+        }
+        self.frame();
+    }
+
     pub fn run_until(&mut self, what: &str, done: impl Fn(&GitMapApp) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !done(&self.app) {

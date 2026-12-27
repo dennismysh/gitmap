@@ -79,6 +79,19 @@ pub fn parse_hex(hex: &str) -> Option<[u8; 3]> {
     Some([(value >> 16) as u8, (value >> 8) as u8, value as u8])
 }
 
+/// Turn a typed color into the "#rrggbb" form that is saved.
+/// The '#' is optional, and three digits are short for six, as in CSS.
+pub fn normalize_hex(input: &str) -> Option<String> {
+    let input = input.trim();
+    let digits = input.strip_prefix('#').unwrap_or(input);
+    let digits = match digits.chars().count() {
+        3 => digits.chars().flat_map(|c| [c, c]).collect(),
+        _ => digits.to_string(),
+    };
+    let [r, g, b] = parse_hex(&digits).filter(|_| !digits.starts_with('#'))?;
+    Some(format!("#{r:02x}{g:02x}{b:02x}"))
+}
+
 /// Return an RGBA color [r, g, b, a] for a given level (0-4) and base accent color.
 /// Level 0 = dark background, levels 1-4 = increasing intensity of the accent color.
 /// An invalid accent color falls back to the default green.

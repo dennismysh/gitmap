@@ -1,9 +1,10 @@
 use crate::config::Config;
-use crate::heatmap::parse_hex;
+use crate::heatmap::{normalize_hex, parse_hex};
 use crate::scanner::GitIdentity;
 use crate::updater::UpdateInfo;
 use eframe::egui;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -23,6 +24,12 @@ pub struct SettingsState {
     pub update_check_status: Option<UpdateCheckStatus>,
     pub icon_changed: bool,
     pub update_triggered: Option<UpdateInfo>,
+    /// Why the last folder picked in "Add Repository" was not added
+    pub add_repo_error: Option<String>,
+    /// "Untrack all" was clicked and is waiting for a yes or no
+    confirm_untrack_all: bool,
+    /// What is wrong with each repo, checked once per visit to settings
+    repo_problems: HashMap<PathBuf, Option<String>>,
 }
 
 impl SettingsState {
@@ -36,12 +43,33 @@ impl SettingsState {
             update_check_status: None,
             icon_changed: false,
             update_triggered: None,
+            add_repo_error: None,
+            confirm_untrack_all: false,
+            repo_problems: HashMap::new(),
+        }
+    }
+
+    /// Finish anything half done when the panel closes.
+    pub fn on_close(&mut self, config: &mut Config) {
+        // Closing the window does not count as leaving the text field
+        self.apply_hex_input(config);
+        self.hex_input = config.accent_color.clone();
+        self.add_repo_error = None;
+        self.confirm_untrack_all = false;
+        self.repo_problems.clear();
+    }
+
+    /// Use the typed accent color, if it is a valid one.
+    fn apply_hex_input(&mut self, config: &mut Config) {
+        if let Some(hex) = normalize_hex(&self.hex_input) {
+            config.accent_color = hex.clone();
+            self.hex_input = hex;
         }
     }
 
     /// Add folders chosen in a file picker to the config.
-    /// Returns whether there were any.
-    pub fn apply_picked_folders(&self, config: &mut Config) -> bool {
+    /// Returns whether the config changed.
+    pub fn apply_picked_folders(&mut self, config: &mut Config) -> bool {
         let root = self
             .discover_root_picker_result
             .try_lock()
@@ -52,7 +80,7 @@ impl SettingsState {
             .try_lock()
             .ok()
             .and_then(|mut guard| guard.take());
-        let any = root.is_some() || repos.is_some();
+        let mut changed = root.is_some();
 
         if let Some(root) = root {
             if !config.auto_discover_roots.contains(&root) {
@@ -60,12 +88,23 @@ impl SettingsState {
             }
         }
         for repo in repos.unwrap_or_default() {
+            if let Some(problem) = repo_problem(&repo) {
+                self.add_repo_error = Some(format!(
+                    "{} was not added: {problem}. To add every repo inside a folder, use Add \
+                     Watch Directory.",
+                    folder_name(&repo)
+                ));
+                continue;
+            }
+            self.add_repo_error = None;
+            self.repo_problems.remove(&repo);
+            changed = true;
             config.untracked_repos.retain(|p| p != &repo);
             if !config.tracked_repos.contains(&repo) {
                 config.tracked_repos.push(repo);
             }
         }
-        any
+        changed
     }
 }
 
@@ -84,6 +123,70 @@ fn identity_text(identity: &GitIdentity) -> String {
         ("", email) => email.to_string(),
         (name, email) => format!("{name} <{email}>"),
     }
+}
+
+/// Why a repo can't be scanned, or None if it can.
+fn repo_problem(repo: &Path) -> Option<String> {
+    if !repo.exists() {
+        return Some("folder not found".to_string());
+    }
+    match git2::Repository::open(repo) {
+        Ok(_) => None,
+        Err(e) if e.code() == git2::ErrorCode::NotFound => Some("not a git repository".to_string()),
+        Err(e) => Some(format!("can't be read ({})", e.message())),
+    }
+}
+
+fn folder_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// The folder a path is in, with the home folder shortened to "~".
+fn short_parent(path: &Path) -> String {
+    let parent = path.parent().unwrap_or(path);
+    match dirs::home_dir().and_then(|home| parent.strip_prefix(home).ok().map(Path::to_path_buf)) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => parent.display().to_string(),
+    }
+}
+
+const SECONDARY: egui::Color32 = egui::Color32::from_rgb(139, 148, 158);
+const ERROR: egui::Color32 = egui::Color32::from_rgb(248, 81, 73);
+
+/// One folder in a list: its name over its location, with a button on the right.
+/// Returns whether the button was clicked.
+fn folder_row(
+    ui: &mut egui::Ui,
+    path: &Path,
+    problem: Option<&str>,
+    name_color: egui::Color32,
+    button: &str,
+    button_hint: &str,
+) -> bool {
+    let row = egui::vec2(ui.available_width(), 30.0);
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(row, layout, |ui| {
+        let clicked = ui.small_button(button).on_hover_text(button_hint).clicked();
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            let full_path = path.display().to_string();
+            let name = egui::RichText::new(folder_name(path)).size(12.0).color(name_color);
+            ui.add(egui::Label::new(name).truncate().show_tooltip_when_elided(false))
+                .on_hover_text(&full_path);
+            let (detail, color) = match problem {
+                Some(problem) => (format!("{problem}: {}", short_parent(path)), ERROR),
+                None => (short_parent(path), SECONDARY),
+            };
+            let detail = egui::RichText::new(detail).size(10.0).color(color);
+            ui.add(egui::Label::new(detail).truncate().show_tooltip_when_elided(false))
+                .on_hover_text(&full_path);
+        });
+        clicked
+    })
+    .inner
 }
 
 pub fn draw_settings(
@@ -130,22 +233,9 @@ pub fn draw_settings(
         } else {
             let mut root_to_remove = None;
             for (i, root) in config.auto_discover_roots.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    let display = root
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| root.display().to_string());
-                    ui.label(
-                        egui::RichText::new(&display)
-                            .size(12.0)
-                            .color(egui::Color32::from_rgb(200, 200, 200)),
-                    );
-                    if ui.small_button("\u{2715}").clicked() {
-                        root_to_remove = Some(i);
-                    }
-                })
-                .response
-                .on_hover_text(root.display().to_string());
+                if folder_row(ui, root, None, egui::Color32::from_rgb(200, 200, 200), "\u{d7}", "Stop watching") {
+                    root_to_remove = Some(i);
+                }
             }
             if let Some(i) = root_to_remove {
                 config.auto_discover_roots.remove(i);
@@ -176,38 +266,47 @@ pub fn draw_settings(
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Tracked Repositories").strong().size(14.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Reset All").clicked() {
-                    // Move all tracked repos to untracked
-                    let all = std::mem::take(&mut config.tracked_repos);
-                    for repo in all {
-                        if !config.untracked_repos.contains(&repo) {
-                            config.untracked_repos.push(repo);
-                        }
-                    }
+                if !config.tracked_repos.is_empty()
+                    && !state.confirm_untrack_all
+                    && ui.small_button("Untrack all").clicked()
+                {
+                    state.confirm_untrack_all = true;
                 }
             });
         });
         ui.add_space(4.0);
 
+        if state.confirm_untrack_all && !config.tracked_repos.is_empty() {
+            let count = config.tracked_repos.len();
+            let noun = if count == 1 { "repository" } else { "repositories" };
+            ui.label(egui::RichText::new(format!("Untrack {count} {noun}?")).size(12.0));
+            ui.horizontal(|ui| {
+                if ui.small_button("Yes, untrack").clicked() {
+                    for repo in std::mem::take(&mut config.tracked_repos) {
+                        if !config.untracked_repos.contains(&repo) {
+                            config.untracked_repos.push(repo);
+                        }
+                    }
+                    state.confirm_untrack_all = false;
+                }
+                if ui.small_button("Cancel").clicked() {
+                    state.confirm_untrack_all = false;
+                }
+            });
+            ui.add_space(4.0);
+        }
+
         // List tracked repos with remove buttons
         let mut to_remove = None;
         for (i, repo) in config.tracked_repos.iter().enumerate() {
-            ui.horizontal(|ui| {
-                let display = repo
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| repo.display().to_string());
-                ui.label(
-                    egui::RichText::new(&display)
-                        .size(12.0)
-                        .color(egui::Color32::from_rgb(200, 200, 200)),
-                );
-                if ui.small_button("\u{2715}").clicked() {
-                    to_remove = Some(i);
-                }
-            })
-            .response
-            .on_hover_text(repo.display().to_string());
+            let problem = state
+                .repo_problems
+                .entry(repo.clone())
+                .or_insert_with(|| repo_problem(repo));
+            let color = egui::Color32::from_rgb(200, 200, 200);
+            if folder_row(ui, repo, problem.as_deref(), color, "\u{d7}", "Untrack") {
+                to_remove = Some(i);
+            }
         }
         if let Some(i) = to_remove {
             let removed = config.tracked_repos.remove(i);
@@ -225,7 +324,11 @@ pub fn draw_settings(
         }
 
         ui.add_space(4.0);
+        if let Some(ref error) = state.add_repo_error {
+            ui.label(egui::RichText::new(error).size(11.0).color(ERROR));
+        }
         if ui.button("Add Repository...").clicked() {
+            state.add_repo_error = None;
             let result = Arc::clone(&state.folder_picker_result);
             let ctx = ui.ctx().clone();
             let picker_flag = Arc::clone(&state.file_picker_active);
@@ -249,29 +352,28 @@ pub fn draw_settings(
         // --- Untracked Repos (removed repos available to re-add) ---
         if !config.untracked_repos.is_empty() {
             ui.add_space(12.0);
-            ui.label(egui::RichText::new("Untracked Repositories").strong().size(14.0));
+            let mut track_all = false;
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Untracked Repositories").strong().size(14.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    track_all = ui.small_button("Track all").clicked();
+                });
+            });
             ui.add_space(4.0);
 
             let mut to_readd = None;
             for (i, repo) in config.untracked_repos.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    let display = repo
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| repo.display().to_string());
-                    ui.label(
-                        egui::RichText::new(&display)
-                            .size(12.0)
-                            .color(egui::Color32::from_rgb(100, 110, 120)),
-                    );
-                    if ui.small_button("+").clicked() {
-                        to_readd = Some(i);
-                    }
-                })
-                .response
-                .on_hover_text(repo.display().to_string());
+                if folder_row(ui, repo, None, SECONDARY, "+", "Track") {
+                    to_readd = Some(i);
+                }
             }
-            if let Some(i) = to_readd {
+            if track_all {
+                for repo in std::mem::take(&mut config.untracked_repos) {
+                    if !config.tracked_repos.contains(&repo) {
+                        config.tracked_repos.push(repo);
+                    }
+                }
+            } else if let Some(i) = to_readd {
                 let repo = config.untracked_repos.remove(i);
                 if !config.tracked_repos.contains(&repo) {
                     config.tracked_repos.push(repo);
@@ -353,11 +455,10 @@ pub fn draw_settings(
 
             // Custom hex color preview swatch
             let is_preset = PRESET_COLORS.iter().any(|(_, hex)| config.accent_color == *hex);
-            let trimmed = state.hex_input.trim();
-            let custom_rgb = parse_hex(trimmed).filter(|_| trimmed.starts_with('#'));
-            let valid_hex = custom_rgb.is_some();
-            let [cr, cg, cb] = custom_rgb.unwrap_or([80, 80, 80]);
-            let custom_selected = !is_preset && valid_hex && config.accent_color == trimmed;
+            let custom_hex = normalize_hex(&state.hex_input);
+            let [cr, cg, cb] = custom_hex.as_deref().and_then(parse_hex).unwrap_or([80, 80, 80]);
+            let custom_selected = !is_preset
+                && custom_hex.is_some_and(|hex| hex.eq_ignore_ascii_case(&config.accent_color));
             let size = if custom_selected { 24.0 } else { 20.0 };
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
@@ -374,23 +475,29 @@ pub fn draw_settings(
                     egui::StrokeKind::Outside,
                 );
             }
-            if response.clicked() && valid_hex {
-                config.accent_color = trimmed.to_string();
+            if response.clicked() {
+                state.apply_hex_input(config);
             }
             response.on_hover_text("Custom");
         });
 
         ui.add_space(4.0);
+        let mut editing_hex = false;
         ui.horizontal(|ui| {
             ui.label("Custom:");
             let response = ui.text_edit_singleline(&mut state.hex_input);
             if response.lost_focus() {
-                let trimmed = state.hex_input.trim();
-                if trimmed.starts_with('#') && parse_hex(trimmed).is_some() {
-                    config.accent_color = trimmed.to_string();
-                }
+                state.apply_hex_input(config);
             }
+            editing_hex = response.has_focus();
         });
+        if !editing_hex && normalize_hex(&state.hex_input).is_none() {
+            ui.label(
+                egui::RichText::new("Not a color. Use 6 or 3 hex digits, like #39d353 or #3d5")
+                    .size(11.0)
+                    .color(ERROR),
+            );
+        }
 
         ui.add_space(12.0);
 
