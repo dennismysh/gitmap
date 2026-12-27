@@ -68,7 +68,7 @@ Background:
 | `discovery` | Recursively finds git repos under a given directory |
 | `discovery_watcher` | Watches parent directories via FSEvents to auto-discover new repos |
 | `icons` | Embeds icon PNGs, handles decode/resize for tray and Finder icons |
-| `login_item` | Installs a LaunchAgent that opens the app at login |
+| `login_item` | Registers the app as a macOS login item (a LaunchAgent on macOS 12) |
 | `updater` | Checks GitHub Releases API for updates, downloads and replaces the .app bundle |
 | `config` | Persists settings (tracked repos, colors, view mode, auto-update) as JSON |
 | `ui` | Popover window with heatmap rendering, settings panel, and update banner |

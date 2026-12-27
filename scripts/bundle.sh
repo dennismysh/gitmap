@@ -31,6 +31,9 @@ cp "$PROJECT_DIR/target/$TARGET/release/gitmap" "$APP_DIR/Contents/MacOS/gitmap"
 cp "$PROJECT_DIR/resources/Info.plist" "$APP_DIR/Contents/Info.plist"
 cp "$PROJECT_DIR/resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 
+# macOS only accepts a signed bundle as a login item, so sign it ad hoc
+codesign --force --sign - "$APP_DIR"
+
 echo "Built: $APP_DIR"
 
 # Kill running instance before replacing

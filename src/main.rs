@@ -75,6 +75,7 @@ fn main() -> eframe::Result<()> {
             // Also refreshes the login item if a new version changes it
             let login_warning = gitmap::login_item::apply(&app.config);
             app.config_warning = config_warning.or(login_warning);
+            gitmap::login_item::finish_migration();
             app.set_tray_icon(tray);
             app.rescan_all();
             Ok(Box::new(app))
