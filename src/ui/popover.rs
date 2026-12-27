@@ -155,6 +155,7 @@ impl GitMapApp {
     fn close_settings(&mut self) {
         if self.show_settings {
             self.show_settings = false;
+            self.settings_state.on_close(&mut self.config);
             self.apply_settings();
         }
     }
@@ -926,7 +927,10 @@ impl eframe::App for GitMapApp {
                         self.show_settings = true;
                     }
                     ui.label(
-                        egui::RichText::new(format!("{} repos", self.config.tracked_repos.len()))
+                        egui::RichText::new(match self.config.tracked_repos.len() {
+                            1 => "1 repo".to_string(),
+                            count => format!("{count} repos"),
+                        })
                             .size(11.0)
                             .color(egui::Color32::from_rgb(100, 110, 120)),
                     );
