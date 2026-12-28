@@ -6,7 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
 use crate::config::{Config, DataMode, TimeRange, ViewMode};
-use crate::heatmap::{color_for_level, grid_dates, grid_dates_range, level_for_value};
+use crate::heatmap::{
+    color_for_level, compact_number, grid_dates, grid_dates_ending, grid_dates_range,
+    level_for_value,
+};
+use crate::scanner::DayStats;
 use crate::store::CommitStore;
 use crate::ui::settings::{self, SettingsState};
 use crate::scan_worker::{ScanMessage, ScanWorker};
@@ -16,6 +20,43 @@ use crate::watcher::RepoWatcher;
 const CELL_SIZE: f32 = 14.0;
 const CELL_SPACING: f32 = 3.0;
 const LABEL_WIDTH: f32 = 30.0;
+const MONTH_LABEL_HEIGHT: f32 = 14.0;
+const MONTH_LABEL_WIDTH: f32 = 24.0;
+/// Views whose cells would be narrower than this scroll instead of shrinking
+const MIN_CELL_WIDTH: f32 = 10.0;
+/// The grid is this tall in every view, so nothing below it moves
+const GRID_HEIGHT: f32 = MONTH_LABEL_HEIGHT + 7.0 * (CELL_SIZE + CELL_SPACING);
+const LABEL_COLOR: egui::Color32 = egui::Color32::from_rgb(139, 148, 158);
+
+/// What is written in each cell.
+#[derive(Clone, Copy, PartialEq)]
+enum CellText {
+    /// Date, commits and lines
+    Full,
+    /// Date, and commits or lines
+    Short,
+    /// Day of the month, and a shortened number
+    Compact,
+    None,
+}
+
+/// Sizes that depend on the view and the space available.
+struct GridLayout {
+    cell: egui::Vec2,
+    /// Space above the cells for month names, if any
+    top: f32,
+    text: CellText,
+}
+
+impl GridLayout {
+    fn column_x(&self, column: usize) -> f32 {
+        column as f32 * (self.cell.x + CELL_SPACING)
+    }
+
+    fn row_y(&self, row: usize) -> f32 {
+        self.top + row as f32 * (self.cell.y + CELL_SPACING)
+    }
+}
 
 #[derive(Debug)]
 pub enum TrayMessage {
@@ -477,15 +518,66 @@ impl GitMapApp {
         }
     }
 
-    /// The weeks shown in the current view, one per column.
-    fn visible_weeks(&self) -> Vec<Vec<chrono::NaiveDate>> {
+    /// The first and last day of the current view.
+    fn visible_range(&self) -> (chrono::NaiveDate, chrono::NaiveDate) {
         match self.config.view_mode {
-            ViewMode::Year => grid_dates(self.config.selected_year),
+            ViewMode::Year => {
+                let year = self.config.selected_year;
+                (
+                    chrono::NaiveDate::from_ymd_opt(year, 1, 1).unwrap(),
+                    chrono::NaiveDate::from_ymd_opt(year, 12, 31).unwrap(),
+                )
+            }
             ViewMode::Rolling => {
                 let today = chrono::Local::now().naive_local().date();
-                let start = today - chrono::Duration::days(self.config.time_range.days());
-                grid_dates_range(start, today)
+                // Today is one of the days
+                let days = self.config.time_range.days() - 1;
+                (today - chrono::Duration::days(days), today)
             }
+        }
+    }
+
+    /// The weeks shown in the current view, one per column. The first and last
+    /// can include days outside `visible_range`, which are left blank.
+    fn visible_weeks(&self) -> Vec<Vec<chrono::NaiveDate>> {
+        let (start, end) = self.visible_range();
+        match (self.config.view_mode, self.config.time_range) {
+            (ViewMode::Year, _) => grid_dates(self.config.selected_year),
+            // Calendar weeks would leave much of so few columns blank
+            (_, TimeRange::Week1) => grid_dates_ending(end, 1),
+            (_, TimeRange::Weeks2) => grid_dates_ending(end, 2),
+            _ => grid_dates_range(start, end),
+        }
+    }
+
+    /// Stretch the cells to fill `width`, or let the grid scroll if there are
+    /// too many weeks to fit.
+    fn grid_layout(&self, columns: usize, width: f32) -> GridLayout {
+        let text = match (self.config.view_mode, self.config.time_range) {
+            (ViewMode::Year, _) => CellText::None,
+            (_, TimeRange::Week1) => CellText::Full,
+            (_, TimeRange::Weeks2) => CellText::Short,
+            (_, TimeRange::Days30) => CellText::Compact,
+            _ => CellText::None,
+        };
+        // Full dates in the cells already name the month
+        let top = match text {
+            CellText::Full | CellText::Short => 0.0,
+            CellText::Compact | CellText::None => MONTH_LABEL_HEIGHT,
+        };
+        let cell_width = |columns: f32| (width + CELL_SPACING) / columns - CELL_SPACING;
+        let mut fitted = cell_width(columns as f32);
+        if fitted < MIN_CELL_WIDTH {
+            // About square, with no week cut off at the edge
+            fitted = cell_width(((width + CELL_SPACING) / (CELL_SIZE + CELL_SPACING)).floor());
+        }
+        GridLayout {
+            cell: egui::vec2(
+                fitted,
+                (GRID_HEIGHT - top) / 7.0 - CELL_SPACING,
+            ),
+            top,
+            text,
         }
     }
 
@@ -494,7 +586,12 @@ impl GitMapApp {
     ///
     /// The grid can be wider than the window. This puts today at the right edge
     /// so the visible part is recent history, not future weeks.
-    fn scroll_offset_for_new_view(&mut self, visible_width: f32) -> Option<f32> {
+    fn scroll_offset_for_new_view(
+        &mut self,
+        weeks: &[Vec<chrono::NaiveDate>],
+        layout: &GridLayout,
+        visible_width: f32,
+    ) -> Option<f32> {
         let view = (
             self.config.view_mode,
             self.config.selected_year,
@@ -504,108 +601,183 @@ impl GitMapApp {
             return None;
         }
         let today = chrono::Local::now().naive_local().date();
-        let column = self
-            .visible_weeks()
-            .iter()
-            .position(|week| week.contains(&today))?;
-        let right_edge = LABEL_WIDTH + (column + 1) as f32 * (CELL_SIZE + CELL_SPACING);
-        Some((right_edge - visible_width).max(0.0))
+        let column = weeks.iter().position(|week| week.contains(&today))?;
+        Some((layout.column_x(column + 1) - CELL_SPACING - visible_width).max(0.0))
     }
 
+    /// The heatmap, with the days of the week staying put while it scrolls.
     fn draw_heatmap(&mut self, ui: &mut egui::Ui) {
         let weeks = self.visible_weeks();
-        let cell_size = CELL_SIZE;
-        let cell_spacing = CELL_SPACING;
-        let label_width = LABEL_WIDTH;
+        self.hovered_info = None;
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+
+            let layout = self.grid_layout(weeks.len(), ui.available_width() - LABEL_WIDTH);
+            let (labels, painter) =
+                ui.allocate_painter(egui::vec2(LABEL_WIDTH, GRID_HEIGHT), egui::Sense::hover());
+            for (row, date) in weeks[0].iter().enumerate() {
+                painter.text(
+                    labels.rect.min + egui::vec2(0.0, layout.row_y(row) + layout.cell.y / 2.0),
+                    egui::Align2::LEFT_CENTER,
+                    date.format("%a"),
+                    egui::FontId::proportional(10.0),
+                    LABEL_COLOR,
+                );
+            }
+
+            let mut scroll_area = egui::ScrollArea::horizontal();
+            if let Some(offset) =
+                self.scroll_offset_for_new_view(&weeks, &layout, ui.available_width())
+            {
+                scroll_area = scroll_area.horizontal_scroll_offset(offset);
+            }
+            scroll_area.show(ui, |ui| self.draw_cells(ui, &weeks, &layout));
+        });
+    }
+
+    fn day_value(&self, stats: &DayStats) -> u32 {
+        match self.config.data_mode {
+            DataMode::Commits => stats.commits,
+            DataMode::LinesChanged => stats.insertions + stats.deletions,
+        }
+    }
+
+    fn draw_cells(
+        &mut self,
+        ui: &mut egui::Ui,
+        weeks: &[Vec<chrono::NaiveDate>],
+        layout: &GridLayout,
+    ) {
+        let (first_day, last_day) = self.visible_range();
+        let in_range = |date: &chrono::NaiveDate| (first_day..=last_day).contains(date);
 
         // Scale colors to the busiest day shown, not the busiest ever
         let max_value = weeks
             .iter()
             .flatten()
+            .filter(|date| in_range(date))
             .filter_map(|date| self.store.get(*date))
-            .map(|s| match self.config.data_mode {
-                DataMode::Commits => s.commits,
-                DataMode::LinesChanged => s.insertions + s.deletions,
-            })
+            .map(|stats| self.day_value(stats))
             .max()
             .unwrap_or(1)
             .max(1);
 
-        let day_labels = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-
-        let total_width = label_width + weeks.len() as f32 * (cell_size + cell_spacing);
-        let total_height = 7.0 * (cell_size + cell_spacing);
-
+        let width = layout.column_x(weeks.len()) - CELL_SPACING;
         let (response, painter) =
-            ui.allocate_painter(egui::vec2(total_width, total_height), egui::Sense::hover());
-
+            ui.allocate_painter(egui::vec2(width, GRID_HEIGHT), egui::Sense::hover());
         let origin = response.rect.min;
-        let pointer_pos = ui.ctx().input(|i| i.pointer.hover_pos());
-        self.hovered_info = None;
+        // Cells scrolled out of view, such as behind the day labels, can't be hovered
+        let pointer_pos = ui
+            .ctx()
+            .input(|i| i.pointer.hover_pos())
+            .filter(|pos| ui.clip_rect().contains(*pos));
 
-        // Draw day labels
-        for (row, label) in day_labels.iter().enumerate() {
-            let y = origin.y + row as f32 * (cell_size + cell_spacing) + cell_size / 2.0;
-            painter.text(
-                egui::pos2(origin.x, y),
-                egui::Align2::LEFT_CENTER,
-                label,
-                egui::FontId::proportional(10.0),
-                egui::Color32::from_rgb(139, 148, 158),
-            );
+        if layout.top > 0.0 {
+            let scrolled =
+                ui.clip_rect().left() + ui.visuals().clip_rect_margin - origin.x;
+            draw_month_labels(&painter, origin, scrolled, weeks, layout, in_range);
         }
 
-        // Draw cells
         for (col, week) in weeks.iter().enumerate() {
             for (row, &date) in week.iter().enumerate() {
-                let x = origin.x + label_width + col as f32 * (cell_size + cell_spacing);
-                let y = origin.y + row as f32 * (cell_size + cell_spacing);
-
+                if !in_range(&date) {
+                    continue;
+                }
                 let cell_rect = egui::Rect::from_min_size(
-                    egui::pos2(x, y),
-                    egui::vec2(cell_size, cell_size),
+                    origin + egui::vec2(layout.column_x(col), layout.row_y(row)),
+                    layout.cell,
                 );
 
                 let stats = self.store.get(date);
-                let value = stats
-                    .map(|s| match self.config.data_mode {
-                        DataMode::Commits => s.commits,
-                        DataMode::LinesChanged => s.insertions + s.deletions,
-                    })
-                    .unwrap_or(0);
-
+                let value = stats.map_or(0, |s| self.day_value(s));
                 let level = level_for_value(value, max_value);
                 let [r, g, b, a] = color_for_level(level, &self.config.accent_color);
+                let fill = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
 
-                painter.rect_filled(
-                    cell_rect,
-                    egui::CornerRadius::same(3),
-                    egui::Color32::from_rgba_unmultiplied(r, g, b, a),
-                );
+                painter.rect_filled(cell_rect, egui::CornerRadius::same(3), fill);
+                self.draw_cell_text(&painter, cell_rect, fill, layout.text, date, stats);
 
-                if let Some(pos) = pointer_pos {
-                    if cell_rect.contains(pos) {
-                        painter.rect_stroke(
-                            cell_rect,
-                            egui::CornerRadius::same(3),
-                            egui::Stroke::new(1.5, egui::Color32::WHITE),
-                            egui::StrokeKind::Outside,
-                        );
-                        let info = if let Some(s) = stats {
-                            format!(
-                                "{}: {} commits, +{} -{} lines",
-                                date.format("%b %d, %Y"),
-                                s.commits,
-                                s.insertions,
-                                s.deletions
-                            )
-                        } else {
-                            format!("{}: No commits", date.format("%b %d, %Y"))
-                        };
-                        self.hovered_info = Some(info);
-                    }
+                if pointer_pos.is_some_and(|pos| cell_rect.contains(pos)) {
+                    painter.rect_stroke(
+                        cell_rect,
+                        egui::CornerRadius::same(3),
+                        egui::Stroke::new(1.5_f32, egui::Color32::WHITE),
+                        egui::StrokeKind::Inside,
+                    );
+                    let info = if let Some(s) = stats {
+                        format!(
+                            "{}: {} commits, +{} -{} lines",
+                            date.format("%b %d, %Y"),
+                            s.commits,
+                            s.insertions,
+                            s.deletions
+                        )
+                    } else {
+                        format!("{}: No commits", date.format("%b %d, %Y"))
+                    };
+                    self.hovered_info = Some(info);
                 }
             }
+        }
+    }
+
+    /// The date on the left of a cell, and what happened that day on the right.
+    fn draw_cell_text(
+        &self,
+        painter: &egui::Painter,
+        cell: egui::Rect,
+        fill: egui::Color32,
+        text: CellText,
+        date: chrono::NaiveDate,
+        stats: Option<&DayStats>,
+    ) {
+        let date_text = match text {
+            CellText::None => return,
+            CellText::Full | CellText::Short => date.format("%b %-d").to_string(),
+            CellText::Compact => date.format("%-d").to_string(),
+        };
+        let value_text = stats.filter(|s| self.day_value(s) > 0).map(|s| {
+            let commits = match s.commits {
+                1 => "1 commit".to_string(),
+                count => format!("{count} commits"),
+            };
+            let lines = format!("+{}  -{}", s.insertions, s.deletions);
+            match (text, self.config.data_mode) {
+                (CellText::Full, _) => format!("{commits}   {lines}"),
+                (CellText::Short, DataMode::Commits) => commits,
+                (CellText::Short, DataMode::LinesChanged) => lines,
+                _ => compact_number(self.day_value(s)),
+            }
+        });
+
+        // The accent color can be anything, so pick text that can be read on it
+        let brightness =
+            0.299 * fill.r() as f32 + 0.587 * fill.g() as f32 + 0.114 * fill.b() as f32;
+        let color = if brightness > 110.0 {
+            egui::Color32::from_rgb(13, 17, 23)
+        } else {
+            egui::Color32::from_rgb(230, 237, 243)
+        };
+        let date_color = if value_text.is_some() { color } else { LABEL_COLOR };
+
+        let inner = cell.shrink2(egui::vec2(5.0, 0.0));
+        let font = egui::FontId::proportional(10.0);
+        painter.text(
+            inner.left_center(),
+            egui::Align2::LEFT_CENTER,
+            date_text,
+            font.clone(),
+            date_color,
+        );
+        if let Some(value_text) = value_text {
+            painter.text(
+                inner.right_center(),
+                egui::Align2::RIGHT_CENTER,
+                value_text,
+                font,
+                color,
+            );
         }
     }
 
@@ -613,19 +785,7 @@ impl GitMapApp {
         let stats = self.store.stats();
         let today = chrono::Local::now().naive_local().date();
 
-        let (range_start, range_end) = match self.config.view_mode {
-            ViewMode::Year => {
-                let year = self.config.selected_year;
-                (
-                    chrono::NaiveDate::from_ymd_opt(year, 1, 1).unwrap(),
-                    chrono::NaiveDate::from_ymd_opt(year, 12, 31).unwrap(),
-                )
-            }
-            ViewMode::Rolling => {
-                let start = today - chrono::Duration::days(self.config.time_range.days());
-                (start, today)
-            }
-        };
+        let (range_start, range_end) = self.visible_range();
 
         let mut total_commits: u32 = 0;
         let mut total_insertions: u32 = 0;
@@ -720,6 +880,47 @@ impl GitMapApp {
                     .color(egui::Color32::from_rgb(139, 148, 158)),
             );
         });
+    }
+}
+
+/// Name each month above the first week that starts in it. A month that starts
+/// left of `scrolled`, the edge of the visible part, is named at that edge.
+fn draw_month_labels(
+    painter: &egui::Painter,
+    origin: egui::Pos2,
+    scrolled: f32,
+    weeks: &[Vec<chrono::NaiveDate>],
+    layout: &GridLayout,
+    in_range: impl Fn(&chrono::NaiveDate) -> bool,
+) {
+    let mut labels: Vec<(f32, chrono::NaiveDate)> = Vec::new();
+    for (col, week) in weeks.iter().enumerate() {
+        let Some(&date) = week.iter().find(|date| in_range(date)) else {
+            continue;
+        };
+        let x = layout.column_x(col);
+        match labels.last() {
+            Some((_, last)) if last.month() == date.month() => continue,
+            // The view starts in the last days of a month: no room for its name
+            Some((last_x, _)) if x - last_x < MONTH_LABEL_WIDTH => {
+                labels.pop();
+            }
+            _ => {}
+        }
+        labels.push((x, date));
+    }
+    for (i, &(x, date)) in labels.iter().enumerate() {
+        let x = x.max(scrolled);
+        if labels.get(i + 1).is_some_and(|(next_x, _)| next_x - x < MONTH_LABEL_WIDTH) {
+            continue;
+        }
+        painter.text(
+            origin + egui::vec2(x, 0.0),
+            egui::Align2::LEFT_TOP,
+            date.format("%b"),
+            egui::FontId::proportional(10.0),
+            LABEL_COLOR,
+        );
     }
 }
 
@@ -980,13 +1181,7 @@ impl eframe::App for GitMapApp {
                 ui.add_space(12.0);
                 self.draw_warnings(ui);
 
-                let mut scroll_area = egui::ScrollArea::horizontal();
-                if let Some(offset) = self.scroll_offset_for_new_view(ui.available_width()) {
-                    scroll_area = scroll_area.horizontal_scroll_offset(offset);
-                }
-                scroll_area.show(ui, |ui| {
-                    self.draw_heatmap(ui);
-                });
+                self.draw_heatmap(ui);
 
                 ui.add_space(8.0);
                 self.draw_legend(ui);

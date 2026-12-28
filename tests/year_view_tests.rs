@@ -21,8 +21,9 @@ fn today_is_visible(harness: &mut Harness) -> bool {
         .iter()
         .filter_map(|clipped| match &clipped.shape {
             // The legend uses the same color but smaller squares
-            egui::Shape::Rect(r) if r.fill == accent && r.rect.width() > 13.0 => {
-                Some(clipped.clip_rect.contains_rect(r.rect))
+            egui::Shape::Rect(r) if r.fill == accent && r.rect.height() > 13.0 => {
+                // Allow for rounding: cells reach exactly to the edge
+                Some(clipped.clip_rect.expand(0.1).contains_rect(r.rect))
             }
             _ => None,
         })
