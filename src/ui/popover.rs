@@ -8,7 +8,7 @@ use std::sync::{mpsc, Arc};
 use crate::config::{Config, DataMode, TimeRange, ViewMode};
 use crate::heatmap::{
     color_for_level, compact_number, grid_dates, grid_dates_ending, grid_dates_range,
-    level_for_value,
+    level_by_rank, level_for_value,
 };
 use crate::scanner::DayStats;
 use crate::store::CommitStore;
@@ -635,16 +635,21 @@ impl GitMapApp {
         let (first_day, last_day) = self.visible_range();
         let in_range = |date: &chrono::NaiveDate| (first_day..=last_day).contains(date);
 
-        // Scale colors to the busiest day shown, not the busiest ever
-        let max_value = weeks
+        // Scale colors to the days shown, not to the busiest day ever
+        let mut values: Vec<u32> = weeks
             .iter()
             .flatten()
             .filter(|date| in_range(date))
             .filter_map(|date| self.store.get(*date))
             .map(|stats| self.day_value(stats))
-            .max()
-            .unwrap_or(1)
-            .max(1);
+            .filter(|value| *value > 0)
+            .collect();
+        values.sort_unstable();
+        let level_of = |value| match self.config.data_mode {
+            DataMode::Commits => level_for_value(value, values.last().copied().unwrap_or(1)),
+            // One day can have hundreds of times the lines of any other
+            DataMode::LinesChanged => level_by_rank(value, &values),
+        };
 
         let width = layout.column_x(weeks.len()) - CELL_SPACING;
         let (response, painter) =
@@ -675,7 +680,7 @@ impl GitMapApp {
 
                 let stats = self.store.get(date);
                 let value = stats.map_or(0, |s| self.day_value(s));
-                let level = level_for_value(value, max_value);
+                let level = level_of(value);
                 let [r, g, b, a] = color_for_level(level, &self.config.accent_color);
                 let fill = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
 
@@ -689,17 +694,7 @@ impl GitMapApp {
                         egui::Stroke::new(1.5_f32, p.text),
                         egui::StrokeKind::Inside,
                     );
-                    let info = if let Some(s) = stats {
-                        format!(
-                            "{}: {} commits, +{} -{} lines",
-                            date.format("%b %d, %Y"),
-                            s.commits,
-                            s.insertions,
-                            s.deletions
-                        )
-                    } else {
-                        format!("{}: No commits", date.format("%b %d, %Y"))
-                    };
+                    let info = describe_day(date, stats);
                     self.hovered_info = Some(info);
                 }
             }
@@ -767,24 +762,29 @@ impl GitMapApp {
         }
     }
 
+    /// Everything in the current view added up.
+    fn visible_total(&self) -> DayStats {
+        let (start, end) = self.visible_range();
+        self.store
+            .stats()
+            .iter()
+            .filter(|(date, _)| (start..=end).contains(*date))
+            .fold(DayStats::default(), |total, (_, day)| total.merge(day))
+    }
+
     fn draw_stats(&self, ui: &mut egui::Ui) {
         let stats = self.store.stats();
         let today = chrono::Local::now().naive_local().date();
 
         let (range_start, range_end) = self.visible_range();
 
-        let mut total_commits: u32 = 0;
-        let mut total_insertions: u32 = 0;
-        let mut total_deletions: u32 = 0;
+        let total = self.visible_total();
         let mut active_days: u32 = 0;
         let mut current_streak: u32 = 0;
         let mut longest_streak: u32 = 0;
 
         for (date, day) in stats {
             if *date >= range_start && *date <= range_end {
-                total_commits += day.commits;
-                total_insertions += day.insertions;
-                total_deletions += day.deletions;
                 if day.commits > 0 {
                     active_days += 1;
                 }
@@ -823,7 +823,7 @@ impl GitMapApp {
 
         let p = Palette::of(ui);
         let numbers = [
-            (total_commits, "Commits"),
+            (total.commits, "Commits"),
             (active_days, "Active days"),
             (current_streak, "Day streak"),
             (longest_streak, "Longest streak"),
@@ -842,7 +842,7 @@ impl GitMapApp {
                 let ui = &mut columns[numbers.len()];
                 ui.spacing_mut().item_spacing.y = 1.0;
                 for (sign, lines, color) in
-                    [("+", total_insertions, p.green), ("\u{2212}", total_deletions, p.red)]
+                    [("+", total.insertions, p.green), ("\u{2212}", total.deletions, p.red)]
                 {
                     let text = format!("{sign}{}", compact_number(lines));
                     ui.label(egui::RichText::new(text).size(12.0).color(color))
@@ -852,12 +852,22 @@ impl GitMapApp {
         });
     }
 
-    /// What the colors mean, and the day being pointed at.
+    /// What the colors mean, and the day being pointed at. If there is none, the
+    /// lines left out of the totals below.
     fn draw_legend(&self, ui: &mut egui::Ui) {
         let secondary = Palette::of(ui).secondary;
         let text = |text: &str| egui::RichText::new(text).size(11.0).color(secondary);
         ui.horizontal(|ui| {
-            ui.label(text(self.hovered_info.as_deref().unwrap_or(" ")));
+            match &self.hovered_info {
+                Some(info) => ui.label(text(info)),
+                None => {
+                    let library = library_lines(&self.visible_total());
+                    let label = library.map_or(" ".to_string(), |lines| {
+                        format!("Library and generated: {lines}")
+                    });
+                    ui.label(text(&label)).on_hover_text(LIBRARY_HELP)
+                }
+            };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 ui.label(text("More"));
@@ -868,7 +878,10 @@ impl GitMapApp {
                     let fill = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
                     ui.painter().rect_filled(rect, 3, fill);
                 }
-                ui.label(text("Less"));
+                // A long description of a day can need the room
+                if ui.available_width() > 24.0 {
+                    ui.label(text("Less"));
+                }
             });
         });
     }
@@ -917,6 +930,45 @@ impl GitMapApp {
                 }
             });
         });
+    }
+}
+
+const LIBRARY_HELP: &str = "Lines of libraries, lockfiles, build output and large data files. \
+    They are not in the totals or colors. To correct a file, set linguist-generated or \
+    -linguist-generated for it in the repo's .gitattributes.";
+
+/// The lines of a day or total that aren't counted as the user's own, if any.
+fn library_lines(stats: &DayStats) -> Option<String> {
+    (stats.library_insertions > 0 || stats.library_deletions > 0).then(|| {
+        format!(
+            "+{} \u{2212}{}",
+            compact_number(stats.library_insertions),
+            compact_number(stats.library_deletions)
+        )
+    })
+}
+
+/// What happened on a day, in one line.
+fn describe_day(date: chrono::NaiveDate, stats: Option<&DayStats>) -> String {
+    let Some(s) = stats else {
+        return format!("{}: No commits", date.format("%b %d, %Y"));
+    };
+    match library_lines(s) {
+        // Shorter, to leave room for the library lines
+        Some(library) => format!(
+            "{}: {} commits, +{} \u{2212}{}, library {library}",
+            date.format("%b %-d"),
+            s.commits,
+            compact_number(s.insertions),
+            compact_number(s.deletions)
+        ),
+        None => format!(
+            "{}: {} commits, +{} -{} lines",
+            date.format("%b %d, %Y"),
+            s.commits,
+            s.insertions,
+            s.deletions
+        ),
     }
 }
 

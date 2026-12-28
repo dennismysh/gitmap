@@ -63,8 +63,8 @@ fn test_scan_repo_counts_line_changes() {
 
 #[test]
 fn test_day_stats_merge() {
-    let a = DayStats { commits: 3, insertions: 10, deletions: 5 };
-    let b = DayStats { commits: 2, insertions: 7, deletions: 3 };
+    let a = DayStats { commits: 3, insertions: 10, deletions: 5, ..Default::default() };
+    let b = DayStats { commits: 2, insertions: 7, deletions: 3, ..Default::default() };
     let merged = a.merge(&b);
     assert_eq!(merged.commits, 5);
     assert_eq!(merged.insertions, 17);

@@ -14,7 +14,12 @@ fn gitmap_days(repo: &Path, identity: &GitIdentity, all_branches: bool) -> Days 
     scan_repo(repo, identity, all_branches)
         .unwrap()
         .into_iter()
-        .map(|(date, s)| (date, (s.commits, s.insertions, s.deletions)))
+        .map(|(date, s)| {
+            // Git doesn't tell library lines apart
+            let insertions = s.insertions + s.library_insertions;
+            let deletions = s.deletions + s.library_deletions;
+            (date, (s.commits, insertions, deletions))
+        })
         .collect()
 }
 

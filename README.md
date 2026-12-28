@@ -13,6 +13,7 @@ Built with Rust using egui/eframe for the UI and tray-icon for menu bar integrat
 - **Commit heatmap** — GitHub-style contribution grid showing daily activity
 - **Two view modes** — Year view (full calendar year) or Rolling view (1 week to 12 months). Shorter timeframes use the extra room to show dates and counts in the grid
 - **Two data modes** — Track commits or lines changed (insertions + deletions)
+- **Your own lines** — Libraries, lockfiles, build output and large data files are counted separately. Correct a file with `linguist-generated` or `-linguist-generated` in `.gitattributes`
 - **All local branches** — Counts unmerged work too, or only the checked-out branch if you prefer
 - **Multi-repo tracking** — Add individual repos or scan a directory to discover all git repos
 - **Watch directories** — Auto-discover new repos in watched folders
@@ -61,6 +62,7 @@ Background:
 | Module | Purpose |
 |--------|---------|
 | `scanner` | Scans git repos using libgit2, filters commits by user identity, collects diff stats |
+| `library_files` | Tells libraries, lockfiles and generated files from the ones you wrote |
 | `scan_worker` | Runs scans and watch-directory searches on a background thread so the UI stays responsive |
 | `store` | In-memory `HashMap<NaiveDate, DayStats>` with JSON persistence |
 | `heatmap` | Generates the date grid and maps values to color intensity levels |
