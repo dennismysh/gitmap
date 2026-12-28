@@ -138,8 +138,8 @@ jobs:
             --window-pos 200 120 \
             --window-size 600 400 \
             --icon-size 100 \
-            --icon "GitMap.app" 150 200 \
-            --app-drop-link 450 200 \
+            --icon "GitMap.app" 147 200 \
+            --app-drop-link 453 200 \
             --background "resources/dmg-background.png" \
             --no-internet-enable \
             "GitMap-${TAG}-macos-universal.dmg" \
