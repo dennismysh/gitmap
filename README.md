@@ -100,7 +100,7 @@ Pushing a version tag triggers a GitHub Actions workflow that:
 2. Creates a universal binary with `lipo`
 3. Packages as `GitMap.app` bundle
 4. Signs with Developer ID certificate and notarizes with Apple
-5. Creates a branded DMG installer
+5. Creates a branded DMG installer, with an animated background drawn by `scripts/dmg-background.py`
 6. Publishes a GitHub Release with the signed `.dmg`
 
 ```bash
