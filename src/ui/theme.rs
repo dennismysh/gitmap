@@ -14,6 +14,8 @@ const CONTROL_HEIGHT: f32 = 22.0;
 pub struct Palette {
     /// Behind everything, where the window can't be translucent
     pub window: Color32,
+    /// Over the blurred desktop, where the window is translucent
+    pub tint: Color32,
     pub text: Color32,
     pub secondary: Color32,
     pub tertiary: Color32,
@@ -39,7 +41,9 @@ impl Palette {
         let rgb = Color32::from_rgb;
         if dark {
             Self {
-                window: rgb(36, 36, 38),
+                window: rgb(10, 16, 32),
+                // The blur alone is a pale gray
+                tint: Color32::from_rgba_unmultiplied(7, 13, 29, 225),
                 text: white(222),
                 secondary: white(150),
                 tertiary: white(90),
@@ -49,7 +53,7 @@ impl Palette {
                 control_hovered: white(38),
                 control_pressed: white(52),
                 segment: white(60),
-                menu: rgb(50, 50, 52),
+                menu: rgb(25, 31, 47),
                 field: black(60),
                 blue: rgb(10, 132, 255),
                 green: rgb(48, 209, 88),
@@ -59,6 +63,7 @@ impl Palette {
         } else {
             Self {
                 window: rgb(242, 242, 244),
+                tint: Color32::TRANSPARENT,
                 text: black(217),
                 secondary: black(150),
                 tertiary: black(90),
@@ -370,6 +375,38 @@ pub fn switch_row(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
     let knob = egui::lerp(track.left() + 9.0..=track.right() - 9.0, amount);
     painter.circle_filled(egui::pos2(knob, track.center().y), 7.5, Color32::WHITE);
     paint_focus(ui, track, 9, &response);
+    response
+}
+
+/// A row that opens another page, with a detail such as a count on the right.
+pub fn page_row(ui: &mut Ui, text: &str, detail: &str, detail_color: Color32) -> Response {
+    let size = egui::vec2(ui.available_width(), CONTROL_HEIGHT);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| {
+        let name = format!("{text}, {detail}");
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name)
+    });
+    let p = Palette::of(ui);
+    if response.hovered() {
+        ui.painter().rect_filled(rect.expand2(egui::vec2(5.0, 0.0)), CONTROL_RADIUS, p.card);
+    }
+    ui.painter().text(
+        rect.left_center(),
+        egui::Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(13.0),
+        p.text,
+    );
+    ui.painter().text(
+        rect.right_center() - egui::vec2(14.0, 0.0),
+        egui::Align2::RIGHT_CENTER,
+        detail,
+        FontId::proportional(12.0),
+        detail_color,
+    );
+    let chevron = rect.right_center() - egui::vec2(4.0, 0.0);
+    paint_chevron(ui, chevron, Direction::Right, p.tertiary);
+    paint_focus(ui, rect, CONTROL_RADIUS, &response);
     response
 }
 
