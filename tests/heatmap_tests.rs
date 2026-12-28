@@ -1,5 +1,7 @@
 use chrono::Datelike;
-use gitmap::heatmap::{color_for_level, grid_dates, level_for_value, normalize_hex, parse_hex};
+use gitmap::heatmap::{
+    color_for_level, grid_dates, level_by_rank, level_for_value, normalize_hex, parse_hex,
+};
 
 #[test]
 fn test_grid_dates_for_year() {
@@ -26,6 +28,17 @@ fn test_level_for_value_max_is_level_4() {
 fn test_level_for_value_distributes_evenly() {
     let level = level_for_value(5, 20);
     assert!(level >= 1 && level <= 3);
+}
+
+#[test]
+fn test_level_by_rank_is_not_skewed_by_a_huge_value() {
+    let values = [10, 20, 30, 40, 50, 60, 70, 600_000];
+    let levels = values.map(|value| level_by_rank(value, &values));
+    assert_eq!(levels, [1, 1, 2, 2, 3, 3, 4, 4]);
+    assert_eq!(level_by_rank(0, &values), 0);
+    assert_eq!(level_by_rank(0, &[]), 0);
+    // The only active day is the busiest one
+    assert_eq!(level_by_rank(5, &[5]), 4);
 }
 
 #[test]

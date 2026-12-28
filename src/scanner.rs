@@ -1,14 +1,25 @@
 use chrono::NaiveDate;
-use git2::{BranchType, Oid, Repository};
+use git2::{BranchType, Commit, Oid, Patch, Repository};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+use crate::library_files::{attributes_id, LibraryFiles};
+
+/// libgit2 only looks for renames among this many files, 1000 by default. Past
+/// that, moving a big folder counts as deleting and adding everything in it.
+const RENAME_LIMIT: usize = 100_000;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DayStats {
     pub commits: u32,
     pub insertions: u32,
     pub deletions: u32,
+    /// Lines of libraries, lockfiles and generated files, not included above
+    #[serde(default)]
+    pub library_insertions: u32,
+    #[serde(default)]
+    pub library_deletions: u32,
 }
 
 impl DayStats {
@@ -17,7 +28,18 @@ impl DayStats {
             commits: self.commits + other.commits,
             insertions: self.insertions + other.insertions,
             deletions: self.deletions + other.deletions,
+            library_insertions: self.library_insertions + other.library_insertions,
+            library_deletions: self.library_deletions + other.library_deletions,
         }
+    }
+
+    fn subtract(&mut self, other: &DayStats) {
+        self.commits = self.commits.saturating_sub(other.commits);
+        self.insertions = self.insertions.saturating_sub(other.insertions);
+        self.deletions = self.deletions.saturating_sub(other.deletions);
+        self.library_insertions =
+            self.library_insertions.saturating_sub(other.library_insertions);
+        self.library_deletions = self.library_deletions.saturating_sub(other.library_deletions);
     }
 }
 
@@ -28,6 +50,9 @@ pub struct RepoStats {
     /// The commits history was counted from (empty in files from before 0.5.7)
     #[serde(default)]
     tips: Vec<String>,
+    /// The .gitattributes files that lines were split by
+    #[serde(default)]
+    attributes: String,
     pub identity: GitIdentity,
     pub days: HashMap<NaiveDate, DayStats>,
 }
@@ -104,6 +129,10 @@ pub fn update_repo(
         return Ok(None);
     }
 
+    // Editing .gitattributes can change how lines in every older commit are split
+    let attributes = attributes_id(&repo)?;
+    let previous = previous.filter(|p| p.attributes == attributes);
+
     // An old tip may have been garbage collected; fall back to a full scan.
     let days = match previous.and_then(|p| apply_tip_changes(&repo, identity, p, &tips).ok()) {
         Some(days) => days,
@@ -112,6 +141,7 @@ pub fn update_repo(
 
     Ok(Some(RepoStats {
         tips: tip_ids,
+        attributes,
         identity: identity.clone(),
         days,
     }))
@@ -139,9 +169,7 @@ fn apply_tip_changes(
     }
     for (date, stats) in removed {
         if let Some(day) = days.get_mut(&date) {
-            day.commits = day.commits.saturating_sub(stats.commits);
-            day.insertions = day.insertions.saturating_sub(stats.insertions);
-            day.deletions = day.deletions.saturating_sub(stats.deletions);
+            day.subtract(&stats);
         }
     }
     days.retain(|_, day| day.commits > 0);
@@ -178,6 +206,7 @@ fn collect_stats(
     }
 
     let mut stats: HashMap<NaiveDate, DayStats> = HashMap::new();
+    let mut library_files = LibraryFiles::new(repo);
 
     for oid_result in revwalk {
         let oid = oid_result?;
@@ -201,37 +230,52 @@ fn collect_stats(
             continue;
         }
 
-        // Skip line stats for merge commits (parent_count > 1) to avoid
-        // double-counting: the constituent commits already account for the
-        // same line changes. Merge commits still count toward commit totals.
-        let (insertions, deletions) = if commit.parent_count() > 1 {
-            (0, 0)
-        } else if commit.parent_count() == 1 {
-            let parent = commit.parent(0)?;
-            let parent_tree = parent.tree()?;
-            let commit_tree = commit.tree()?;
-            let mut diff = repo.diff_tree_to_tree(Some(&parent_tree), Some(&commit_tree), None)?;
-            let mut find_opts = git2::DiffFindOptions::new();
-            find_opts.renames(true);
-            diff.find_similar(Some(&mut find_opts))?;
-            let diff_stats = diff.stats()?;
-            (diff_stats.insertions() as u32, diff_stats.deletions() as u32)
-        } else {
-            // Initial commit (no parents) — skip line stats.
-            // These are almost always project scaffolding / generated files
-            // (e.g. Unity boilerplate) that inflate stats meaninglessly.
-            (0, 0)
-        };
-
-        let entry = stats.entry(date).or_insert(DayStats {
-            commits: 0,
-            insertions: 0,
-            deletions: 0,
-        });
+        let entry = stats.entry(date).or_default();
         entry.commits += 1;
-        entry.insertions += insertions;
-        entry.deletions += deletions;
+
+        // Only commits with exactly one parent have their lines counted.
+        // Merges would count the merged commits' lines a second time. Initial
+        // commits are almost always project scaffolding, generated files or data
+        // (e.g. Unity boilerplate) that inflate stats meaninglessly.
+        if commit.parent_count() == 1 {
+            add_lines(repo, &commit, &mut library_files, entry)?;
+        }
     }
 
     Ok(stats)
+}
+
+/// Add the lines a commit changed compared to its first parent.
+fn add_lines(
+    repo: &Repository,
+    commit: &Commit,
+    library_files: &mut LibraryFiles,
+    day: &mut DayStats,
+) -> Result<(), git2::Error> {
+    let parent_tree = commit.parent(0)?.tree()?;
+    let mut diff = repo.diff_tree_to_tree(Some(&parent_tree), Some(&commit.tree()?), None)?;
+    let mut find_opts = git2::DiffFindOptions::new();
+    find_opts.renames(true).rename_limit(RENAME_LIMIT);
+    diff.find_similar(Some(&mut find_opts))?;
+
+    for (i, delta) in diff.deltas().enumerate() {
+        // None for binary files
+        let Some(patch) = Patch::from_diff(&diff, i)? else {
+            continue;
+        };
+        let (_, insertions, deletions) = patch.line_stats()?;
+        // A deleted file has its old path here too
+        let is_library = delta
+            .new_file()
+            .path()
+            .is_some_and(|path| library_files.contains(path, insertions + deletions));
+        if is_library {
+            day.library_insertions += insertions as u32;
+            day.library_deletions += deletions as u32;
+        } else {
+            day.insertions += insertions as u32;
+            day.deletions += deletions as u32;
+        }
+    }
+    Ok(())
 }

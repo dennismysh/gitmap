@@ -95,6 +95,17 @@ pub fn level_for_value(value: u32, max_value: u32) -> u8 {
     }
 }
 
+/// Map a value to a level 0-4 by its rank among all `values`, which must be
+/// sorted and without zeros. A quarter of them gets each level, so a few huge
+/// values can't push all others down to level 1.
+pub fn level_by_rank(value: u32, values: &[u32]) -> u8 {
+    if value == 0 || values.is_empty() {
+        return 0;
+    }
+    let up_to_value = values.partition_point(|v| *v <= value);
+    (4 * up_to_value).div_ceil(values.len()).max(1) as u8
+}
+
 /// The color of a day without commits
 pub const EMPTY_CELL: [u8; 4] = [128, 128, 128, 38];
 
