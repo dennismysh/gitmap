@@ -48,10 +48,11 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_decorations(false)
-            .with_inner_size([420.0, 370.0])
+            .with_inner_size([420.0, 340.0])
             .with_position([-10000.0_f32, -10000.0_f32])
             .with_always_on_top()
             .with_resizable(false)
+            .with_transparent(true)
             .with_has_shadow(true)
             .with_title_shown(false)
             .with_titlebar_shown(false),
@@ -61,7 +62,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "GitMap",
         options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
             let tray = tray_icon::TrayIconBuilder::new()
                 .with_icon(icon)
                 .with_icon_as_template(icon_as_template)
@@ -76,6 +77,7 @@ fn main() -> eframe::Result<()> {
             let login_warning = gitmap::login_item::apply(&app.config);
             app.config_warning = config_warning.or(login_warning);
             gitmap::login_item::finish_migration();
+            app.window_is_translucent = gitmap::window::make_translucent(cc);
             app.set_tray_icon(tray);
             app.rescan_all();
             Ok(Box::new(app))

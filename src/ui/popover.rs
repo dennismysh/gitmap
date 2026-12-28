@@ -13,6 +13,7 @@ use crate::heatmap::{
 use crate::scanner::DayStats;
 use crate::store::CommitStore;
 use crate::ui::settings::{self, SettingsState};
+use crate::ui::theme::{self, Direction, Palette};
 use crate::scan_worker::{ScanMessage, ScanWorker};
 use crate::discovery_watcher::DiscoveryWatcher;
 use crate::watcher::RepoWatcher;
@@ -26,7 +27,7 @@ const MONTH_LABEL_WIDTH: f32 = 24.0;
 const MIN_CELL_WIDTH: f32 = 10.0;
 /// The grid is this tall in every view, so nothing below it moves
 const GRID_HEIGHT: f32 = MONTH_LABEL_HEIGHT + 7.0 * (CELL_SIZE + CELL_SPACING);
-const LABEL_COLOR: egui::Color32 = egui::Color32::from_rgb(139, 148, 158);
+const CELL_RADIUS: u8 = 4;
 
 /// What is written in each cell.
 #[derive(Clone, Copy, PartialEq)]
@@ -111,6 +112,10 @@ pub struct GitMapApp {
     last_update_check: std::time::Instant,
     discovery_watcher: Option<DiscoveryWatcher>,
     tray_icon: Option<tray_icon::TrayIcon>,
+    /// The system draws the background of the window
+    pub window_is_translucent: bool,
+    /// Fonts and colors have been set
+    styled: bool,
 }
 
 impl GitMapApp {
@@ -194,6 +199,8 @@ impl GitMapApp {
             last_update_check: std::time::Instant::now(),
             discovery_watcher,
             tray_icon: None,
+            window_is_translucent: false,
+            styled: false,
         }
     }
 
@@ -400,66 +407,44 @@ impl GitMapApp {
     }
 
     fn draw_header(&mut self, ui: &mut egui::Ui) {
-        let dim = egui::Color32::from_rgb(100, 110, 120);
-        let bright = egui::Color32::from_rgb(230, 237, 243);
+        let p = Palette::of(ui);
         let year_active = self.config.view_mode == ViewMode::Year;
-        let year_color = if year_active { bright } else { dim };
 
         ui.horizontal(|ui| {
             ui.heading("gitmap");
+            ui.add_space(6.0);
 
-            ui.add_space(16.0);
-
-            if ui.small_button("\u{25C0}").clicked() {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if theme::chevron_button(ui, Direction::Left, "Previous year").clicked() {
                 self.config.selected_year -= 1;
                 self.config.view_mode = ViewMode::Year;
             }
-            let year_label = ui.label(
-                egui::RichText::new(format!("{}", self.config.selected_year))
-                    .strong()
-                    .size(16.0)
-                    .color(year_color),
-            );
-            if year_label.interact(egui::Sense::click()).clicked() {
+            let year = egui::RichText::new(self.config.selected_year.to_string())
+                .size(13.0)
+                .color(if year_active { p.text } else { p.tertiary });
+            if ui.add(egui::Label::new(year).sense(egui::Sense::click())).clicked() {
                 self.config.selected_year = chrono::Local::now().naive_local().date().year();
                 self.config.view_mode = ViewMode::Year;
             }
-            if ui.small_button("\u{25B6}").clicked() {
+            if theme::chevron_button(ui, Direction::Right, "Next year").clicked() {
                 self.config.selected_year += 1;
                 self.config.view_mode = ViewMode::Year;
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                egui::ComboBox::from_id_salt("time_range")
-                    .selected_text(self.config.time_range.label())
-                    .width(90.0)
-                    .show_ui(ui, |ui| {
-                        for &range in TimeRange::all() {
-                            if ui.selectable_value(
-                                &mut self.config.time_range,
-                                range,
-                                range.label(),
-                            ).clicked() {
-                                self.config.view_mode = ViewMode::Rolling;
-                            }
-                        }
-                    });
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let ranges = TimeRange::all().iter().map(|&range| (range, range.label()));
+                let range = self.config.time_range;
+                if let Some(range) = theme::popup_button(ui, "time_range", range, ranges) {
+                    self.config.time_range = range;
+                    self.config.view_mode = ViewMode::Rolling;
+                }
 
-                egui::ComboBox::from_id_salt("data_mode")
-                    .selected_text(self.config.data_mode.label())
-                    .width(110.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.config.data_mode,
-                            DataMode::Commits,
-                            DataMode::Commits.label(),
-                        );
-                        ui.selectable_value(
-                            &mut self.config.data_mode,
-                            DataMode::LinesChanged,
-                            DataMode::LinesChanged.label(),
-                        );
-                    });
+                let modes = [
+                    (DataMode::Commits, "Commits", DataMode::Commits.label()),
+                    (DataMode::LinesChanged, "Lines", DataMode::LinesChanged.label()),
+                ];
+                theme::segmented(ui, &mut self.config.data_mode, &modes);
             });
         });
     }
@@ -474,9 +459,9 @@ impl GitMapApp {
                 "Your settings can't be saved, so changes will be lost when GitMap quits: {reason}"
             ))
             .size(11.0)
-            .color(egui::Color32::from_rgb(210, 153, 34)),
+            .color(Palette::of(ui).orange),
         );
-        if ui.small_button("Try again").clicked() {
+        if ui.button("Try again").clicked() {
             self.save_config();
         }
         ui.add_space(4.0);
@@ -484,16 +469,13 @@ impl GitMapApp {
 
     /// Problems the user needs to know about.
     fn draw_warnings(&mut self, ui: &mut egui::Ui) {
-        let warning = |text: String| {
-            egui::RichText::new(text)
-                .size(11.0)
-                .color(egui::Color32::from_rgb(210, 153, 34))
-        };
+        let orange = Palette::of(ui).orange;
+        let warning = |text: String| egui::RichText::new(text).size(11.0).color(orange);
 
         let mut dismissed = false;
         if let Some(ref message) = self.config_warning {
             ui.label(warning(message.clone()));
-            dismissed = ui.small_button("Dismiss").clicked();
+            dismissed = ui.button("Dismiss").clicked();
             ui.add_space(4.0);
         }
         if dismissed {
@@ -622,7 +604,7 @@ impl GitMapApp {
                     egui::Align2::LEFT_CENTER,
                     date.format("%a"),
                     egui::FontId::proportional(10.0),
-                    LABEL_COLOR,
+                    Palette::of(ui).secondary,
                 );
             }
 
@@ -649,6 +631,7 @@ impl GitMapApp {
         weeks: &[Vec<chrono::NaiveDate>],
         layout: &GridLayout,
     ) {
+        let p = Palette::of(ui);
         let (first_day, last_day) = self.visible_range();
         let in_range = |date: &chrono::NaiveDate| (first_day..=last_day).contains(date);
 
@@ -676,7 +659,8 @@ impl GitMapApp {
         if layout.top > 0.0 {
             let scrolled =
                 ui.clip_rect().left() + ui.visuals().clip_rect_margin - origin.x;
-            draw_month_labels(&painter, origin, scrolled, weeks, layout, in_range);
+            let color = p.secondary;
+            draw_month_labels(&painter, origin, scrolled, weeks, layout, color, in_range);
         }
 
         for (col, week) in weeks.iter().enumerate() {
@@ -695,14 +679,14 @@ impl GitMapApp {
                 let [r, g, b, a] = color_for_level(level, &self.config.accent_color);
                 let fill = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
 
-                painter.rect_filled(cell_rect, egui::CornerRadius::same(3), fill);
-                self.draw_cell_text(&painter, cell_rect, fill, layout.text, date, stats);
+                painter.rect_filled(cell_rect, CELL_RADIUS, fill);
+                self.draw_cell_text(&painter, &p, cell_rect, fill, layout.text, date, stats);
 
                 if pointer_pos.is_some_and(|pos| cell_rect.contains(pos)) {
                     painter.rect_stroke(
                         cell_rect,
-                        egui::CornerRadius::same(3),
-                        egui::Stroke::new(1.5_f32, egui::Color32::WHITE),
+                        CELL_RADIUS,
+                        egui::Stroke::new(1.5_f32, p.text),
                         egui::StrokeKind::Inside,
                     );
                     let info = if let Some(s) = stats {
@@ -726,6 +710,7 @@ impl GitMapApp {
     fn draw_cell_text(
         &self,
         painter: &egui::Painter,
+        p: &Palette,
         cell: egui::Rect,
         fill: egui::Color32,
         text: CellText,
@@ -752,14 +737,15 @@ impl GitMapApp {
         });
 
         // The accent color can be anything, so pick text that can be read on it
+        let fill = p.window.blend(fill);
         let brightness =
             0.299 * fill.r() as f32 + 0.587 * fill.g() as f32 + 0.114 * fill.b() as f32;
         let color = if brightness > 110.0 {
-            egui::Color32::from_rgb(13, 17, 23)
+            egui::Color32::from_black_alpha(217)
         } else {
-            egui::Color32::from_rgb(230, 237, 243)
+            egui::Color32::from_white_alpha(230)
         };
-        let date_color = if value_text.is_some() { color } else { LABEL_COLOR };
+        let date_color = if value_text.is_some() { color } else { p.secondary };
 
         let inner = cell.shrink2(egui::vec2(5.0, 0.0));
         let font = egui::FontId::proportional(10.0);
@@ -835,50 +821,101 @@ impl GitMapApp {
             d += chrono::Duration::days(1);
         }
 
-        let dim = egui::Color32::from_rgb(139, 148, 158);
-
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(format!("{}", total_commits)).strong().size(13.0));
-            ui.label(egui::RichText::new("commits").size(11.0).color(dim));
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(format!("+{}", total_insertions)).size(11.0).color(egui::Color32::from_rgb(63, 185, 80)));
-            ui.label(egui::RichText::new(format!("-{}", total_deletions)).size(11.0).color(egui::Color32::from_rgb(248, 81, 73)));
-        });
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(format!("{}", active_days)).strong().size(13.0));
-            ui.label(egui::RichText::new("active days").size(11.0).color(dim));
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(format!("{}", current_streak)).strong().size(13.0));
-            ui.label(egui::RichText::new("day streak").size(11.0).color(dim));
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(format!("{}", longest_streak)).strong().size(13.0));
-            ui.label(egui::RichText::new("longest").size(11.0).color(dim));
+        let p = Palette::of(ui);
+        let numbers = [
+            (total_commits, "Commits"),
+            (active_days, "Active days"),
+            (current_streak, "Day streak"),
+            (longest_streak, "Longest streak"),
+        ];
+        theme::card(ui, |ui| {
+            // The last column holds two numbers side by side
+            ui.columns(numbers.len() + 1, |columns| {
+                let label = |ui: &mut egui::Ui, text: &str| {
+                    ui.label(egui::RichText::new(text).size(10.0).color(p.secondary));
+                };
+                for (ui, (number, name)) in columns.iter_mut().zip(numbers) {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(egui::RichText::new(number.to_string()).size(17.0));
+                    label(ui, name);
+                }
+                let ui = &mut columns[numbers.len()];
+                ui.spacing_mut().item_spacing.y = 1.0;
+                for (sign, lines, color) in
+                    [("+", total_insertions, p.green), ("\u{2212}", total_deletions, p.red)]
+                {
+                    let text = format!("{sign}{}", compact_number(lines));
+                    ui.label(egui::RichText::new(text).size(12.0).color(color))
+                        .on_hover_text(format!("{sign}{lines} lines"));
+                }
+            });
         });
     }
 
+    /// What the colors mean, and the day being pointed at.
     fn draw_legend(&self, ui: &mut egui::Ui) {
+        let secondary = Palette::of(ui).secondary;
+        let text = |text: &str| egui::RichText::new(text).size(11.0).color(secondary);
         ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("Less")
-                    .size(11.0)
-                    .color(egui::Color32::from_rgb(139, 148, 158)),
-            );
-            for level in 0..=4 {
-                let [r, g, b, a] = color_for_level(level, &self.config.accent_color);
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                ui.painter().rect_filled(
-                    rect,
-                    egui::CornerRadius::same(2),
-                    egui::Color32::from_rgba_unmultiplied(r, g, b, a),
+            ui.label(text(self.hovered_info.as_deref().unwrap_or(" ")));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.label(text("More"));
+                for level in (0..=4).rev() {
+                    let [r, g, b, a] = color_for_level(level, &self.config.accent_color);
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(11.0, 11.0), egui::Sense::hover());
+                    let fill = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
+                    ui.painter().rect_filled(rect, 3, fill);
+                }
+                ui.label(text("Less"));
+            });
+        });
+    }
+
+    /// The settings button and what the app is doing, at the bottom of the window.
+    fn draw_footer(&mut self, ui: &mut egui::Ui) {
+        let p = Palette::of(ui);
+        let text = |text: String| egui::RichText::new(text).size(11.0).color(p.secondary);
+
+        let mut requested_update = None;
+        if let Some(ref info) = self.available_update {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Update available: v{}", info.version)).size(12.0),
                 );
+                if self.update_in_progress {
+                    ui.label(text("Updating...".to_string()));
+                    return;
+                }
+                if let Some(ref reason) = self.update_failed {
+                    ui.label(egui::RichText::new("Update failed").size(12.0).color(p.red))
+                        .on_hover_text(reason);
+                }
+                let label = if self.update_failed.is_some() { "Retry" } else { "Update" };
+                if ui.button(label).clicked() {
+                    requested_update = Some(info.clone());
+                }
+            });
+            ui.add_space(4.0);
+        }
+        if let Some(info) = requested_update {
+            self.start_update(info);
+        }
+
+        ui.horizontal(|ui| {
+            if ui.button("\u{2699}  Settings").clicked() {
+                self.show_settings = true;
             }
-            ui.label(
-                egui::RichText::new("More")
-                    .size(11.0)
-                    .color(egui::Color32::from_rgb(139, 148, 158)),
-            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(text(match self.config.tracked_repos.len() {
+                    1 => "1 repo".to_string(),
+                    count => format!("{count} repos"),
+                }));
+                if self.scanning {
+                    ui.label(text("Scanning...".to_string()));
+                }
+            });
         });
     }
 }
@@ -891,6 +928,7 @@ fn draw_month_labels(
     scrolled: f32,
     weeks: &[Vec<chrono::NaiveDate>],
     layout: &GridLayout,
+    color: egui::Color32,
     in_range: impl Fn(&chrono::NaiveDate) -> bool,
 ) {
     let mut labels: Vec<(f32, chrono::NaiveDate)> = Vec::new();
@@ -919,15 +957,15 @@ fn draw_month_labels(
             egui::Align2::LEFT_TOP,
             date.format("%b"),
             egui::FontId::proportional(10.0),
-            LABEL_COLOR,
+            color,
         );
     }
 }
 
 impl eframe::App for GitMapApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        // Match our dark background: rgb(13, 17, 23)
-        [13.0 / 255.0, 17.0 / 255.0, 23.0 / 255.0, 1.0]
+        // Outside the rounded corners
+        [0.0; 4]
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -939,7 +977,10 @@ impl eframe::App for GitMapApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.set_visuals(egui::Visuals::dark());
+        if !self.styled {
+            self.styled = true;
+            theme::apply(ctx);
+        }
 
         // A folder picker can finish after settings has already closed
         if self.settings_state.apply_picked_folders(&mut self.config) && !self.show_settings {
@@ -1130,19 +1171,28 @@ impl eframe::App for GitMapApp {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
 
         // Always render content (window lives off-screen when hidden)
+        let background = match self.window_is_translucent {
+            true => egui::Color32::TRANSPARENT,
+            false => ctx.style().visuals.panel_fill,
+        };
         let frame = egui::Frame::new()
-            .fill(egui::Color32::from_rgb(13, 17, 23))
+            .fill(background)
             .inner_margin(16.0)
-            .corner_radius(12.0);
+            .corner_radius(theme::WINDOW_RADIUS);
 
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-            ui.visuals_mut().override_text_color =
-                Some(egui::Color32::from_rgb(230, 237, 243));
-
             if self.show_settings {
-                if ui.button("\u{25C0} Back").clicked() {
+                let title = ui.max_rect().center_top() + egui::vec2(0.0, 11.0);
+                if theme::back_button(ui).clicked() {
                     self.close_settings();
                 }
+                ui.painter().text(
+                    title,
+                    egui::Align2::CENTER_CENTER,
+                    "Settings",
+                    egui::TextStyle::Heading.resolve(ui.style()),
+                    ui.visuals().text_color(),
+                );
                 ui.add_space(8.0);
                 self.draw_save_error(ui);
                 settings::draw_settings(
@@ -1177,88 +1227,23 @@ impl eframe::App for GitMapApp {
                     self.start_update(info);
                 }
             } else {
+                // Placed first so that nothing can push it out of the window
+                egui::TopBottomPanel::bottom("footer")
+                    .frame(egui::Frame::new())
+                    .show_separator_line(false)
+                    .show_inside(ui, |ui| self.draw_footer(ui));
+
                 self.draw_header(ui);
                 ui.add_space(12.0);
-                self.draw_warnings(ui);
-
-                self.draw_heatmap(ui);
-
-                ui.add_space(8.0);
-                self.draw_legend(ui);
-
-                ui.add_space(4.0);
-                if let Some(ref info) = self.hovered_info {
-                    ui.label(
-                        egui::RichText::new(info)
-                            .size(12.0)
-                            .color(egui::Color32::from_rgb(139, 148, 158)),
-                    );
-                } else {
-                    ui.label(egui::RichText::new(" ").size(12.0));
-                }
-
-                ui.add_space(4.0);
-                ui.separator();
-                ui.add_space(4.0);
-
-                ui.horizontal(|ui| {
-                    if ui.button("\u{2699} Settings").clicked() {
-                        self.show_settings = true;
-                    }
-                    ui.label(
-                        egui::RichText::new(match self.config.tracked_repos.len() {
-                            1 => "1 repo".to_string(),
-                            count => format!("{count} repos"),
-                        })
-                            .size(11.0)
-                            .color(egui::Color32::from_rgb(100, 110, 120)),
-                    );
-                    if self.scanning {
-                        ui.label(
-                            egui::RichText::new("Scanning...")
-                                .size(11.0)
-                                .color(egui::Color32::from_rgb(100, 110, 120)),
-                        );
-                    }
+                // Warnings can take more room than there is
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.draw_warnings(ui);
+                    self.draw_heatmap(ui);
+                    ui.add_space(6.0);
+                    self.draw_legend(ui);
+                    ui.add_space(8.0);
+                    self.draw_stats(ui);
                 });
-
-                self.draw_stats(ui);
-
-                // Update banner
-                let mut requested_update = None;
-                if let Some(ref info) = self.available_update {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("Update available: v{}", info.version))
-                                .size(12.0)
-                                .color(egui::Color32::from_rgb(88, 166, 255)),
-                        );
-                        if self.update_in_progress {
-                            ui.label(
-                                egui::RichText::new("Updating...")
-                                    .size(12.0)
-                                    .color(egui::Color32::from_rgb(139, 148, 158)),
-                            );
-                        } else {
-                            if let Some(ref reason) = self.update_failed {
-                                ui.label(
-                                    egui::RichText::new("Update failed")
-                                        .size(12.0)
-                                        .color(egui::Color32::from_rgb(248, 81, 73)),
-                                )
-                                .on_hover_text(reason);
-                            }
-                            let label = if self.update_failed.is_some() { "Retry" } else { "Update" };
-                            if ui.small_button(label).clicked() {
-                                requested_update = Some(info.clone());
-                            }
-                        }
-                    });
-                }
-                if let Some(info) = requested_update {
-                    self.start_update(info);
-                }
             }
         });
     }
