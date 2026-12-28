@@ -85,11 +85,14 @@ fn test_cells_scrolled_behind_the_weekdays_cannot_be_hovered() {
     let mut harness = Harness::open();
     show(&mut harness, TimeRange::Months12);
     let label = harness.find_text("Wed").unwrap();
-    let hidden = cells(&mut harness).iter().any(|cell| cell.x_range().contains(label.x));
+    // Two points, since one can be in the gap between two cells, depending on the font
+    let points = [label.x, label.x + 4.0];
+    let hidden = cells(&mut harness)
+        .iter()
+        .any(|cell| points.iter().any(|&x| cell.x_range().contains(x)));
     assert!(hidden, "a cell is scrolled behind the label");
 
-    // Twice, in case the pointer is in the gap between two cells
-    for x in [label.x, label.x + 4.0] {
+    for x in points {
         harness.events.push(egui::Event::PointerMoved(egui::pos2(x, label.y)));
         harness.frame();
         assert!(!harness.shows("No commits"));
