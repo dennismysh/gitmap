@@ -1172,7 +1172,7 @@ impl eframe::App for GitMapApp {
 
         // Always render content (window lives off-screen when hidden)
         let background = match self.window_is_translucent {
-            true => egui::Color32::TRANSPARENT,
+            true => Palette::new(ctx.style().visuals.dark_mode).tint,
             false => ctx.style().visuals.panel_fill,
         };
         let frame = egui::Frame::new()
@@ -1183,13 +1183,12 @@ impl eframe::App for GitMapApp {
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             if self.show_settings {
                 let title = ui.max_rect().center_top() + egui::vec2(0.0, 11.0);
-                if theme::back_button(ui).clicked() {
-                    self.close_settings();
-                }
+                let page = self.settings_state.page;
+                let mut back = theme::back_button(ui).clicked();
                 ui.painter().text(
                     title,
                     egui::Align2::CENTER_CENTER,
-                    "Settings",
+                    page.title(),
                     egui::TextStyle::Heading.resolve(ui.style()),
                     ui.visuals().text_color(),
                 );
@@ -1204,8 +1203,11 @@ impl eframe::App for GitMapApp {
                 );
 
                 // The color field handles Escape itself while it is being edited
-                if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                back |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                if back && page == settings::Page::Main {
                     self.close_settings();
+                } else if back {
+                    self.settings_state.open_page(settings::Page::Main);
                 }
 
                 if self.settings_state.icon_changed {

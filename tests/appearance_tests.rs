@@ -27,15 +27,14 @@ fn test_follows_light_and_dark_mode() {
 }
 
 #[test]
-fn test_leaves_a_translucent_window_to_the_system() {
+fn test_a_translucent_window_lets_the_desktop_through() {
     let mut harness = Harness::open();
     harness.app.window_is_translucent = true;
-    let window = egui::vec2(420.0, harness.height);
-    let painted = harness.frame().shapes.iter().any(|clipped| match &clipped.shape {
-        egui::Shape::Rect(r) => r.rect.size() == window && r.fill.a() > 0,
-        _ => false,
-    });
-    assert!(!painted);
+    for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        harness.system_theme = theme;
+        harness.frame();
+        assert!(background(&mut harness).a() < 255, "{theme:?}");
+    }
 }
 
 #[test]

@@ -4,12 +4,21 @@ mod common;
 
 use common::{git, init_repo, Harness};
 use eframe::egui;
+use gitmap::ui::settings::Page;
 use std::path::PathBuf;
 
 /// Settings in a window tall enough to show everything.
 fn open_settings() -> Harness {
     let mut harness = Harness::with_settings_open();
     harness.height = 2000.0;
+    harness.frame();
+    harness
+}
+
+/// One page of settings, in a window tall enough to show everything.
+fn open_page(page: Page) -> Harness {
+    let mut harness = open_settings();
+    harness.app.settings_state.open_page(page);
     harness.frame();
     harness
 }
@@ -52,7 +61,12 @@ fn test_all_text_can_be_drawn_by_the_font() {
     harness.app.config.tracked_repos.push("/x/tracked".into());
     harness.app.config.untracked_repos.push("/x/untracked".into());
     harness.app.config.auto_discover_roots.push("/x/watched".into());
-    let text = harness.visible_text().concat();
+    let mut text = harness.visible_text().concat();
+    for page in [Page::TrackedRepos, Page::UntrackedRepos, Page::WatchDirectories] {
+        harness.app.settings_state.open_page(page);
+        harness.frame();
+        text += &harness.visible_text().concat();
+    }
     let ctx = egui::Context::default();
     let _ = ctx.run(Default::default(), |_| {});
     ctx.fonts(|fonts| {
@@ -64,7 +78,7 @@ fn test_all_text_can_be_drawn_by_the_font() {
 
 #[test]
 fn test_remove_button_untracks_a_repo() {
-    let mut harness = open_settings();
+    let mut harness = open_page(Page::TrackedRepos);
     harness.app.config.tracked_repos.push("/x/one".into());
     harness.click_text("\u{d7}");
     assert!(harness.app.config.tracked_repos.is_empty());
@@ -74,7 +88,7 @@ fn test_remove_button_untracks_a_repo() {
 #[test]
 fn test_untrack_all_asks_first_and_track_all_undoes_it() {
     let repos = [PathBuf::from("/x/one"), PathBuf::from("/x/two")];
-    let mut harness = open_settings();
+    let mut harness = open_page(Page::TrackedRepos);
     harness.app.config.tracked_repos = repos.to_vec();
 
     harness.click_text("Untrack all");
@@ -87,25 +101,27 @@ fn test_untrack_all_asks_first_and_track_all_undoes_it() {
     harness.click_text("Yes, untrack");
     assert!(harness.app.config.tracked_repos.is_empty());
 
+    harness.app.settings_state.open_page(Page::UntrackedRepos);
+    harness.frame();
     harness.click_text("Track all");
     assert_eq!(harness.app.config.tracked_repos, repos);
     assert!(harness.app.config.untracked_repos.is_empty());
 }
 
 #[test]
-fn test_unanswered_untrack_all_is_forgotten_when_settings_close() {
-    let mut harness = open_settings();
+fn test_unanswered_untrack_all_is_forgotten_when_leaving_the_page() {
+    let mut harness = open_page(Page::TrackedRepos);
     harness.app.config.tracked_repos.push("/x/one".into());
     harness.click_text("Untrack all");
     harness.click_text("Back");
-    harness.app.show_settings = true;
+    harness.click_text("Tracked Repositories");
     assert!(!harness.shows("Untrack 1 repository?"));
     assert_eq!(harness.app.config.tracked_repos.len(), 1);
 }
 
 #[test]
 fn test_repos_with_the_same_name_show_where_they_are() {
-    let mut harness = open_settings();
+    let mut harness = open_page(Page::TrackedRepos);
     let home = dirs::home_dir().unwrap();
     harness.app.config.tracked_repos = vec![home.join("work/api"), "/client/api".into()];
     assert!(harness.shows("~/work"));
@@ -117,7 +133,7 @@ fn test_folder_that_is_not_a_repo_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let plain = dir.path().join("plain");
     std::fs::create_dir(&plain).unwrap();
-    let mut harness = open_settings();
+    let mut harness = open_page(Page::TrackedRepos);
 
     let picked = harness.app.settings_state.folder_picker_result.clone();
     *picked.lock().unwrap() = Some(vec![plain]);
@@ -133,7 +149,7 @@ fn test_folder_that_is_not_a_repo_is_refused() {
 #[test]
 fn test_unusable_tracked_repos_are_marked() {
     let dir = tempfile::tempdir().unwrap();
-    let mut harness = open_settings();
+    let mut harness = open_page(Page::TrackedRepos);
     harness.app.config.tracked_repos = vec![init_repo(dir.path())];
     assert!(!harness.shows("not found"));
     harness.app.config.tracked_repos.push(dir.path().join("deleted"));
@@ -175,7 +191,7 @@ fn test_typed_color_is_kept_on_click_outside() {
 
 #[test]
 fn test_double_click_removes_only_one_repo() {
-    let mut harness = open_settings();
+    let mut harness = open_page(Page::TrackedRepos);
     harness.app.config.tracked_repos = vec!["/x/one".into(), "/x/two".into(), "/x/three".into()];
     harness.click_text("\u{d7}");
     harness.click_text("\u{d7}");
@@ -190,15 +206,34 @@ fn test_double_click_removes_only_one_repo() {
 }
 
 #[test]
-fn test_long_repo_lists_do_not_push_the_page_down() {
+fn test_repo_pages_open_from_settings_and_lead_back() {
     let mut harness = open_settings();
-    let repos = |kind: &str| (0..40).map(|i| format!("/{kind}/{i}").into()).collect();
-    harness.app.config.tracked_repos = repos("tracked");
-    harness.app.config.untracked_repos = repos("untracked");
+    harness.app.config.tracked_repos.push("/x/website".into());
+    assert!(!harness.shows("website"), "repos are not listed on the main page");
+    assert!(harness.shows("1 of 1 can't be read"));
+
+    harness.click_text("Tracked Repositories");
+    assert!(harness.shows("website"));
+    harness.click_text("Back");
+    assert!(harness.app.show_settings);
+    assert_eq!(harness.app.settings_state.page, Page::Main);
+
+    // Escape leads back one page at a time
+    harness.click_text("Watch Directories");
+    assert_eq!(harness.app.settings_state.page, Page::WatchDirectories);
+    press(&mut harness, egui::Key::Escape);
+    assert!(harness.app.show_settings);
     harness.frame();
-    harness.frame();
-    let updates = harness.find_text("Updates").unwrap().y;
-    assert!(updates < 1100.0, "Updates is {updates} px down");
+    press(&mut harness, egui::Key::Escape);
+    assert!(!harness.app.show_settings);
+}
+
+#[test]
+fn test_settings_reopen_on_the_main_page() {
+    let mut harness = open_page(Page::UntrackedRepos);
+    harness.focused = false;
+    harness.run_until("settings closed", |app| !app.show_settings);
+    assert_eq!(harness.app.settings_state.page, Page::Main);
 }
 
 #[test]
@@ -219,7 +254,7 @@ fn test_every_identity_in_use_is_shown() {
 
 #[test]
 fn test_removing_a_watch_directory_offers_to_untrack_its_repos() {
-    let mut harness = open_settings();
+    let mut harness = open_page(Page::WatchDirectories);
     let config = &mut harness.app.config;
     config.tracked_repos = vec!["/dev/one".into(), "/dev/work/two".into(), "/other/three".into()];
     config.auto_discover_roots = vec!["/dev".into(), "/dev/work".into()];
@@ -257,37 +292,48 @@ fn test_every_control_has_a_name_for_screen_readers() {
         ..Default::default()
     };
     let mut state = gitmap::ui::settings::SettingsState::new(&config);
-    let mut draw = || {
-        let size = egui::vec2(420.0, 2000.0);
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-            ..Default::default()
+    let mut names = Vec::new();
+    for page in [Page::Main, Page::TrackedRepos, Page::UntrackedRepos, Page::WatchDirectories] {
+        state.open_page(page);
+        let mut draw = || {
+            let size = egui::vec2(420.0, 2000.0);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    gitmap::ui::settings::draw_settings(ui, &mut config, &mut state, false, None)
+                });
+            })
         };
-        ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                gitmap::ui::settings::draw_settings(ui, &mut config, &mut state, false, None)
-            });
-        })
-    };
-    draw();
-    let nodes = draw().platform_output.accesskit_update.unwrap().nodes;
-    let controls: Vec<_> = nodes
-        .iter()
-        .map(|(_, node)| node)
-        .filter(|node| node.supports_action(egui::accesskit::Action::Focus))
-        .collect();
-    for node in &controls {
-        assert!(node.label().is_some() || !node.labelled_by().is_empty(), "unnamed: {node:?}");
+        draw();
+        let nodes = draw().platform_output.accesskit_update.unwrap().nodes;
+        let controls = nodes
+            .iter()
+            .map(|(_, node)| node)
+            .filter(|node| node.supports_action(egui::accesskit::Action::Focus));
+        for node in controls {
+            let named = node.label().is_some() || !node.labelled_by().is_empty();
+            assert!(named, "unnamed: {node:?}");
+            names.extend(node.label().map(str::to_string));
+        }
     }
-    let names: Vec<_> = controls.iter().filter_map(|node| node.label()).collect();
-    for name in ["Logo color: Lemon", "Accent color: Custom", "Untrack one", "Track two"] {
-        assert!(names.contains(&name), "{name} is not in {names:?}");
+    for name in [
+        "Logo color: Lemon",
+        "Accent color: Custom",
+        "Untrack one",
+        "Track two",
+        "Untracked Repositories, 1",
+    ] {
+        assert!(names.iter().any(|n| n == name), "{name} is not in {names:?}");
     }
 }
 
 #[test]
 fn test_scroll_bars_do_not_cover_the_remove_buttons() {
     let mut harness = Harness::with_settings_open(); // the real, small window
+    harness.app.settings_state.open_page(Page::WatchDirectories);
     harness.app.config.auto_discover_roots = vec!["/x/watched".into()];
     harness.frame();
     let button = harness.find_text("\u{d7}").unwrap();
