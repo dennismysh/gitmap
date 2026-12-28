@@ -13,10 +13,16 @@ use crate::heatmap::{
 use crate::scanner::DayStats;
 use crate::store::CommitStore;
 use crate::ui::settings::{self, SettingsState};
+use crate::ui::stats::{self, StatsState};
 use crate::ui::theme::{self, Direction, Palette};
 use crate::scan_worker::{ScanMessage, ScanWorker};
 use crate::discovery_watcher::DiscoveryWatcher;
 use crate::watcher::RepoWatcher;
+
+/// The popover, as `main` opens it
+pub const WINDOW_SIZE: egui::Vec2 = egui::vec2(420.0, 340.0);
+/// The stats page has far more to show
+const STATS_SIZE: egui::Vec2 = egui::vec2(780.0, 660.0);
 
 const CELL_SIZE: f32 = 14.0;
 const CELL_SPACING: f32 = 3.0;
@@ -93,6 +99,8 @@ pub struct GitMapApp {
     drawn_view: Option<(ViewMode, i32, TimeRange)>,
     pub show_settings: bool,
     pub settings_state: SettingsState,
+    pub show_stats: bool,
+    pub stats_state: StatsState,
     applied: AppliedSettings,
     watcher: Option<RepoWatcher>,
     last_icon_rect: Option<tray_icon::Rect>,
@@ -177,6 +185,8 @@ impl GitMapApp {
             drawn_view: None,
             show_settings: false,
             settings_state,
+            show_stats: false,
+            stats_state: StatsState::default(),
             // Nothing has been scanned yet
             applied: AppliedSettings {
                 tracked_repos: Vec::new(),
@@ -215,6 +225,47 @@ impl GitMapApp {
             self.show_settings = false;
             self.settings_state.on_close(&mut self.config);
             self.apply_settings();
+        }
+    }
+
+    fn open_stats(&mut self, ctx: &egui::Context) {
+        self.show_stats = true;
+        self.place_window(ctx);
+    }
+
+    /// Leave the stats page, if open.
+    fn close_stats(&mut self, ctx: &egui::Context) {
+        if self.show_stats {
+            self.show_stats = false;
+            self.stats_state.on_close();
+            self.place_window(ctx);
+        }
+    }
+
+    /// Fit the window to the current page and put it under the tray icon.
+    fn place_window(&self, ctx: &egui::Context) {
+        let mut size = WINDOW_SIZE;
+        if self.show_stats {
+            size = STATS_SIZE;
+            if let Some(screen) = ctx.input(|i| i.viewport().monitor_size) {
+                // Leaves room for the menu bar and the Dock
+                size.y = size.y.min(screen.y - 100.0).max(WINDOW_SIZE.y);
+            }
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+
+        // tray-icon gives physical pixels, egui expects logical points
+        if let Some(ref rect) = self.last_icon_rect {
+            let scale = ctx.pixels_per_point() as f64;
+            let icon_center_x = (rect.position.x + rect.size.width as f64 / 2.0) / scale;
+            // Menu bar icons are near the right edge of the screen, so a wider
+            // page only grows to the left
+            let right = icon_center_x + (WINDOW_SIZE.x / 2.0) as f64;
+            let x = right - size.x as f64;
+            let y = (rect.position.y + rect.size.height as f64) / scale;
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                x as f32, y as f32,
+            )));
         }
     }
 
@@ -852,6 +903,35 @@ impl GitMapApp {
         });
     }
 
+    fn draw_stats_page(&mut self, ui: &mut egui::Ui) {
+        let title = ui.max_rect().center_top() + egui::vec2(0.0, 11.0);
+        let mut back = false;
+        ui.horizontal(|ui| {
+            back = theme::back_button(ui).clicked();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                stats::draw_period_picker(ui, &mut self.stats_state);
+            });
+        });
+        ui.painter().text(
+            title,
+            egui::Align2::CENTER_CENTER,
+            "Stats",
+            egui::TextStyle::Heading.resolve(ui.style()),
+            ui.visuals().text_color(),
+        );
+        ui.add_space(8.0);
+        stats::draw_stats_page(
+            ui,
+            &mut self.stats_state,
+            &self.store,
+            &self.config.accent_color,
+            self.scanning,
+        );
+        if back || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.close_stats(ui.ctx());
+        }
+    }
+
     /// What the colors mean, and the day being pointed at. If there is none, the
     /// lines left out of the totals below.
     fn draw_legend(&self, ui: &mut egui::Ui) {
@@ -919,6 +999,9 @@ impl GitMapApp {
         ui.horizontal(|ui| {
             if ui.button("\u{2699}  Settings").clicked() {
                 self.show_settings = true;
+            }
+            if ui.button("Stats").clicked() {
+                self.open_stats(ui.ctx());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(text(match self.config.tracked_repos.len() {
@@ -1164,24 +1247,12 @@ impl eframe::App for GitMapApp {
                             self.scan_worker.scan(&repo);
                         }
 
-                        // Position under the tray icon
-                        // tray-icon gives physical pixels, egui expects logical points
-                        if let Some(ref rect) = self.last_icon_rect {
-                            let scale = ctx.pixels_per_point() as f64;
-                            let icon_center_x =
-                                (rect.position.x + rect.size.width as f64 / 2.0) / scale;
-                            let popover_width = 420.0_f64;
-                            let x = icon_center_x - (popover_width / 2.0);
-                            let y = (rect.position.y + rect.size.height as f64) / scale;
-
-                            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
-                                egui::pos2(x as f32, y as f32),
-                            ));
-                        }
+                        self.place_window(ctx);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     } else {
                         // Hide by moving off-screen
                         self.close_settings();
+                        self.close_stats(ctx);
                         self.save_config();
                         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
                             egui::pos2(-10000.0, -10000.0),
@@ -1212,6 +1283,7 @@ impl eframe::App for GitMapApp {
             {
                 self.visible = false;
                 self.close_settings();
+                self.close_stats(ctx);
                 self.focus_lost_at = None;
                 self.save_config();
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
@@ -1280,6 +1352,8 @@ impl eframe::App for GitMapApp {
                     self.available_update = Some(info.clone());
                     self.start_update(info);
                 }
+            } else if self.show_stats {
+                self.draw_stats_page(ui);
             } else {
                 // Placed first so that nothing can push it out of the window
                 egui::TopBottomPanel::bottom("footer")

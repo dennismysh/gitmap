@@ -1,9 +1,11 @@
-use chrono::NaiveDate;
+use chrono::{NaiveDate, NaiveDateTime};
 use git2::{BranchType, Commit, Oid, Patch, Repository};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use crate::ai::{self, AiMark};
+use crate::languages::language_of;
 use crate::library_files::{attributes_id, LibraryFiles};
 
 /// libgit2 only looks for renames among this many files, 1000 by default. Past
@@ -55,6 +57,39 @@ pub struct RepoStats {
     attributes: String,
     pub identity: GitIdentity,
     pub days: HashMap<NaiveDate, DayStats>,
+    /// Each commit behind `days`, and those an AI made. Not saved, because
+    /// every launch scans all repos again.
+    #[serde(skip)]
+    pub commits: Vec<CommitRecord>,
+}
+
+/// One commit, for the stats page.
+#[derive(Debug, Clone)]
+pub struct CommitRecord {
+    pub id: Oid,
+    /// Seconds since 1970
+    pub timestamp: i64,
+    /// The author's date and time where they were
+    pub local_time: NaiveDateTime,
+    pub is_merge: bool,
+    /// Lines, not counting libraries and generated files. Like in the grid,
+    /// merges and initial commits have none.
+    pub insertions: u32,
+    pub deletions: u32,
+    /// Changed lines per language, adding up to the lines above
+    pub languages: Vec<(&'static str, u32)>,
+    /// The first line of the message
+    pub subject: String,
+    /// The author is an AI, so this is not one of the user's own commits
+    pub by_ai: bool,
+    /// AI tools that made the commit or helped
+    pub ai: Vec<AiMark>,
+}
+
+impl CommitRecord {
+    pub fn lines(&self) -> u32 {
+        self.insertions + self.deletions
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,7 +159,9 @@ pub fn update_repo(
     let tips = find_tips(&repo, all_branches)?;
     let tip_ids: Vec<String> = tips.iter().map(Oid::to_string).collect();
 
-    let previous = previous.filter(|p| p.identity == *identity);
+    // Stats loaded from disk lack the commits, so they can't be built on
+    let previous = previous
+        .filter(|p| p.identity == *identity && (p.days.is_empty() || !p.commits.is_empty()));
     if previous.is_some_and(|p| p.tips == tip_ids) {
         return Ok(None);
     }
@@ -134,8 +171,10 @@ pub fn update_repo(
     let previous = previous.filter(|p| p.attributes == attributes);
 
     // An old tip may have been garbage collected; fall back to a full scan.
-    let days = match previous.and_then(|p| apply_tip_changes(&repo, identity, p, &tips).ok()) {
-        Some(days) => days,
+    let Scan { days, commits } = match previous
+        .and_then(|p| apply_tip_changes(&repo, identity, p, &tips).ok())
+    {
+        Some(scan) => scan,
         None => collect_stats(&repo, identity, &tips, &[])?,
     };
 
@@ -144,6 +183,7 @@ pub fn update_repo(
         attributes,
         identity: identity.clone(),
         days,
+        commits,
     }))
 }
 
@@ -152,7 +192,7 @@ fn apply_tip_changes(
     identity: &GitIdentity,
     previous: &RepoStats,
     tips: &[Oid],
-) -> Result<HashMap<NaiveDate, DayStats>, git2::Error> {
+) -> Result<Scan, git2::Error> {
     let old_tips = previous
         .tips
         .iter()
@@ -162,18 +202,23 @@ fn apply_tip_changes(
     let removed = collect_stats(repo, identity, &old_tips, tips)?;
 
     let mut days = previous.days.clone();
-    for (date, stats) in added {
+    for (date, stats) in added.days {
         days.entry(date)
             .and_modify(|day| *day = day.merge(&stats))
             .or_insert(stats);
     }
-    for (date, stats) in removed {
+    for (date, stats) in removed.days {
         if let Some(day) = days.get_mut(&date) {
             day.subtract(&stats);
         }
     }
     days.retain(|_, day| day.commits > 0);
-    Ok(days)
+
+    let removed: HashSet<Oid> = removed.commits.iter().map(|commit| commit.id).collect();
+    let mut commits = previous.commits.clone();
+    commits.retain(|commit| !removed.contains(&commit.id));
+    commits.extend(added.commits);
+    Ok(Scan { days, commits })
 }
 
 /// Scan a git repository's full history and return daily commit stats.
@@ -187,7 +232,13 @@ pub fn scan_repo(
 ) -> Result<HashMap<NaiveDate, DayStats>, git2::Error> {
     let repo = Repository::open(repo_path)?;
     let tips = find_tips(&repo, all_branches)?;
-    collect_stats(&repo, identity, &tips, &[])
+    Ok(collect_stats(&repo, identity, &tips, &[])?.days)
+}
+
+/// The user's daily stats, and the commits behind them plus any an AI made.
+struct Scan {
+    days: HashMap<NaiveDate, DayStats>,
+    commits: Vec<CommitRecord>,
 }
 
 /// Collect stats for commits reachable from any of `from` but none of `hide`.
@@ -196,7 +247,7 @@ fn collect_stats(
     identity: &GitIdentity,
     from: &[Oid],
     hide: &[Oid],
-) -> Result<HashMap<NaiveDate, DayStats>, git2::Error> {
+) -> Result<Scan, git2::Error> {
     let mut revwalk = repo.revwalk()?;
     for tip in from {
         revwalk.push(*tip)?;
@@ -206,6 +257,7 @@ fn collect_stats(
     }
 
     let mut stats: HashMap<NaiveDate, DayStats> = HashMap::new();
+    let mut commits = Vec::new();
     let mut library_files = LibraryFiles::new(repo);
 
     for oid_result in revwalk {
@@ -219,30 +271,52 @@ fn collect_stats(
         let offset_minutes = git_time.offset_minutes();
         let offset = chrono::FixedOffset::east_opt(offset_minutes * 60)
             .unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap());
-        let date = chrono::DateTime::from_timestamp(timestamp, 0)
-            .map(|dt| dt.with_timezone(&offset).date_naive())
-            .unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
+        let local_time = chrono::DateTime::from_timestamp(timestamp, 0)
+            .unwrap_or_default()
+            .with_timezone(&offset)
+            .naive_local();
 
         let author_name = author.name().unwrap_or("");
         let author_email = author.email().unwrap_or("");
 
-        if !identity.matches(author_name, author_email) {
+        let is_own = identity.matches(author_name, author_email);
+        let by_ai = !is_own && ai::identify(author_name, author_email).is_some();
+        if !is_own && !by_ai {
             continue;
         }
-
-        let entry = stats.entry(date).or_default();
-        entry.commits += 1;
 
         // Only commits with exactly one parent have their lines counted.
         // Merges would count the merged commits' lines a second time. Initial
         // commits are almost always project scaffolding, generated files or data
         // (e.g. Unity boilerplate) that inflate stats meaninglessly.
+        let mut lines = DayStats { commits: 1, ..DayStats::default() };
+        let mut languages = Vec::new();
         if commit.parent_count() == 1 {
-            add_lines(repo, &commit, &mut library_files, entry)?;
+            add_lines(repo, &commit, &mut library_files, &mut lines, &mut languages)?;
+        }
+
+        let message = String::from_utf8_lossy(commit.message_bytes());
+        commits.push(CommitRecord {
+            id: oid,
+            timestamp,
+            local_time,
+            is_merge: commit.parent_count() > 1,
+            insertions: lines.insertions,
+            deletions: lines.deletions,
+            languages,
+            subject: message.trim_start().lines().next().unwrap_or("").trim_end().to_string(),
+            by_ai,
+            ai: ai::marks(author_name, author_email, &message),
+        });
+        if is_own {
+            stats
+                .entry(local_time.date())
+                .and_modify(|day| *day = day.merge(&lines))
+                .or_insert(lines);
         }
     }
 
-    Ok(stats)
+    Ok(Scan { days: stats, commits })
 }
 
 /// Add the lines a commit changed compared to its first parent.
@@ -251,6 +325,7 @@ fn add_lines(
     commit: &Commit,
     library_files: &mut LibraryFiles,
     day: &mut DayStats,
+    languages: &mut Vec<(&'static str, u32)>,
 ) -> Result<(), git2::Error> {
     let parent_tree = commit.parent(0)?.tree()?;
     let mut diff = repo.diff_tree_to_tree(Some(&parent_tree), Some(&commit.tree()?), None)?;
@@ -265,16 +340,22 @@ fn add_lines(
         };
         let (_, insertions, deletions) = patch.line_stats()?;
         // A deleted file has its old path here too
-        let is_library = delta
-            .new_file()
-            .path()
-            .is_some_and(|path| library_files.contains(path, insertions + deletions));
+        let path = delta.new_file().path();
+        let is_library =
+            path.is_some_and(|path| library_files.contains(path, insertions + deletions));
         if is_library {
             day.library_insertions += insertions as u32;
             day.library_deletions += deletions as u32;
         } else {
             day.insertions += insertions as u32;
             day.deletions += deletions as u32;
+            let language = path.map_or("Other", language_of);
+            let lines = (insertions + deletions) as u32;
+            match languages.iter_mut().find(|(name, _)| *name == language) {
+                Some((_, total)) => *total += lines,
+                None if lines > 0 => languages.push((language, lines)),
+                None => {}
+            }
         }
     }
     Ok(())

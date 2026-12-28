@@ -41,18 +41,7 @@ fn type_color(harness: &mut Harness, color: &str) {
 }
 
 fn press_enter(harness: &mut Harness) {
-    press(harness, egui::Key::Enter);
-}
-
-fn press(harness: &mut Harness, key: egui::Key) {
-    harness.events = vec![egui::Event::Key {
-        key,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers::NONE,
-    }];
-    harness.frame();
+    harness.press(egui::Key::Enter);
 }
 
 #[test]
@@ -221,10 +210,10 @@ fn test_repo_pages_open_from_settings_and_lead_back() {
     // Escape leads back one page at a time
     harness.click_text("Watch Directories");
     assert_eq!(harness.app.settings_state.page, Page::WatchDirectories);
-    press(&mut harness, egui::Key::Escape);
+    harness.press(egui::Key::Escape);
     assert!(harness.app.show_settings);
     harness.frame();
-    press(&mut harness, egui::Key::Escape);
+    harness.press(egui::Key::Escape);
     assert!(!harness.app.show_settings);
 }
 
@@ -272,12 +261,12 @@ fn test_removing_a_watch_directory_offers_to_untrack_its_repos() {
 fn test_escape_cancels_a_color_then_closes_settings() {
     let mut harness = open_settings();
     type_color(&mut harness, "#ff0000");
-    press(&mut harness, egui::Key::Escape);
+    harness.press(egui::Key::Escape);
     assert!(harness.app.show_settings);
     assert_eq!(harness.app.config.accent_color, "#39d353");
     assert_eq!(harness.app.settings_state.hex_input, "#39d353");
     harness.frame();
-    press(&mut harness, egui::Key::Escape);
+    harness.press(egui::Key::Escape);
     assert!(!harness.app.show_settings);
 }
 

@@ -16,7 +16,8 @@ pub struct Harness {
     tray: mpsc::Sender<TrayMessage>,
     ctx: egui::Context,
     pub focused: bool,
-    /// Window height, normally the real one
+    /// Window size, normally that of the main page
+    pub width: f32,
     pub height: f32,
     /// Whether macOS is in light or dark mode
     pub system_theme: egui::Theme,
@@ -42,6 +43,7 @@ impl Harness {
             tray,
             ctx: egui::Context::default(),
             focused: true,
+            width: 420.0,
             height: 340.0,
             system_theme: egui::Theme::Dark,
             events: Vec::new(),
@@ -69,7 +71,7 @@ impl Harness {
         let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(420.0, self.height),
+                egui::vec2(self.width, self.height),
             )),
             events: std::mem::take(&mut self.events),
             system_theme: Some(self.system_theme),
@@ -111,6 +113,17 @@ impl Harness {
             }
             _ => None,
         })
+    }
+
+    pub fn press(&mut self, key: egui::Key) {
+        self.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        self.frame();
     }
 
     /// Click the first thing showing exactly this text.

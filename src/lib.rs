@@ -1,8 +1,11 @@
+pub mod ai;
+pub mod analysis;
 pub mod config;
 pub mod icons;
 pub mod discovery;
 pub mod discovery_watcher;
 pub mod heatmap;
+pub mod languages;
 pub mod library_files;
 pub mod login_item;
 pub mod scan_worker;
