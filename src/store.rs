@@ -12,6 +12,9 @@ pub struct CommitStore {
     /// Sum of all `repos`, rebuilt whenever they change.
     #[serde(skip)]
     totals: HashMap<NaiveDate, DayStats>,
+    /// Goes up whenever `repos` changes
+    #[serde(skip)]
+    revision: u64,
 }
 
 impl CommitStore {
@@ -25,6 +28,15 @@ impl CommitStore {
 
     pub fn get(&self, date: NaiveDate) -> Option<&DayStats> {
         self.totals.get(&date)
+    }
+
+    pub fn repos(&self) -> impl Iterator<Item = (&Path, &RepoStats)> {
+        self.repos.iter().map(|(path, stats)| (path.as_path(), stats))
+    }
+
+    /// A number that changes whenever the stats do.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn repo(&self, path: &Path) -> Option<&RepoStats> {
@@ -61,6 +73,7 @@ impl CommitStore {
     }
 
     fn rebuild_totals(&mut self) {
+        self.revision += 1;
         self.totals.clear();
         for (date, stats) in self.repos.values().flat_map(|repo| &repo.days) {
             self.totals

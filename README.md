@@ -13,6 +13,8 @@ Built with Rust using egui/eframe for the UI and tray-icon for menu bar integrat
 - **Commit heatmap** — GitHub-style contribution grid showing daily activity
 - **Two view modes** — Year view (full calendar year) or Rolling view (1 week to 12 months). Shorter timeframes use the extra room to show dates and counts in the grid
 - **Two data modes** — Track commits or lines changed (insertions + deletions)
+- **Stats page** — When you commit, how big, in what languages and repos, plus punch card, sessions, records, and some proper nerdery (autocorrelation, Benford's law, your Eddington number)
+- **Made with AI** — How many commits an AI made or helped with, by tool and model, going by the authors, co-authors and footers in git
 - **Your own lines** — Libraries, lockfiles, build output and large data files are counted separately. Correct a file with `linguist-generated` or `-linguist-generated` in `.gitattributes`
 - **All local branches** — Counts unmerged work too, or only the checked-out branch if you prefer
 - **Multi-repo tracking** — Add individual repos or scan a directory to discover all git repos
@@ -46,7 +48,8 @@ Requires [Rust](https://rustup.rs/) toolchain.
 Menu Bar (tray-icon)
   └─ Popover Window (eframe/egui)
        ├─ Heatmap View — grid of colored cells, one per day
-       ├─ Stats — commits, active days, streaks
+       ├─ Totals — commits, active days, streaks
+       ├─ Stats — a bigger page with charts
        └─ Settings — repos, colors, auto-update toggle
 
 Background:
@@ -65,6 +68,9 @@ Background:
 | `library_files` | Tells libraries, lockfiles and generated files from the ones you wrote |
 | `scan_worker` | Runs scans and watch-directory searches on a background thread so the UI stays responsive |
 | `store` | In-memory `HashMap<NaiveDate, DayStats>` with JSON persistence |
+| `analysis` | Computes everything on the stats page from the scanned commits |
+| `ai` | Recognizes AI tools and models by the marks they leave in commits |
+| `languages` | Names the language of a file by its path |
 | `heatmap` | Generates the date grid and maps values to color intensity levels |
 | `watcher` | Watches `.git` directories via FSEvents for real-time commit detection |
 | `discovery` | Recursively finds git repos under a given directory |
