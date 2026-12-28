@@ -10,3 +10,4 @@ pub mod store;
 pub mod ui;
 pub mod updater;
 pub mod watcher;
+pub mod window;

@@ -14,7 +14,7 @@ fn test_save_failure_is_shown_until_saving_works() {
     let blocker = gitmap::config::data_dir().join("config.json.tmp");
     std::fs::create_dir_all(&blocker).unwrap();
 
-    harness.click_text("\u{25C0} Back");
+    harness.click_text("Back");
     assert!(harness.shows(SAVE_ERROR), "in the main view");
     harness.app.show_settings = true;
     harness.frame();

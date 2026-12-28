@@ -18,6 +18,8 @@ pub struct Harness {
     pub focused: bool,
     /// Window height, normally the real one
     pub height: f32,
+    /// Whether macOS is in light or dark mode
+    pub system_theme: egui::Theme,
     /// Input for the next frame
     pub events: Vec<egui::Event>,
 }
@@ -40,7 +42,8 @@ impl Harness {
             tray,
             ctx: egui::Context::default(),
             focused: true,
-            height: 370.0,
+            height: 340.0,
+            system_theme: egui::Theme::Dark,
             events: Vec::new(),
         };
         harness.click_tray_icon();
@@ -69,6 +72,7 @@ impl Harness {
                 egui::vec2(420.0, self.height),
             )),
             events: std::mem::take(&mut self.events),
+            system_theme: Some(self.system_theme),
             ..Default::default()
         };
         input.viewports.entry(input.viewport_id).or_default().focused = Some(self.focused);

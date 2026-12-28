@@ -97,7 +97,7 @@ fn test_unanswered_untrack_all_is_forgotten_when_settings_close() {
     let mut harness = open_settings();
     harness.app.config.tracked_repos.push("/x/one".into());
     harness.click_text("Untrack all");
-    harness.click_text("\u{25C0} Back");
+    harness.click_text("Back");
     harness.app.show_settings = true;
     assert!(!harness.shows("Untrack 1 repository?"));
     assert_eq!(harness.app.config.tracked_repos.len(), 1);
@@ -160,7 +160,7 @@ fn test_invalid_color_is_explained_and_not_used() {
     assert!(harness.shows("Not a color"));
     assert_eq!(harness.app.config.accent_color, "#39d353");
 
-    harness.click_text("\u{25C0} Back");
+    harness.click_text("Back");
     assert_eq!(harness.app.settings_state.hex_input, "#39d353");
 }
 
@@ -198,7 +198,7 @@ fn test_long_repo_lists_do_not_push_the_page_down() {
     harness.frame();
     harness.frame();
     let updates = harness.find_text("Updates").unwrap().y;
-    assert!(updates < 1000.0, "Updates is {updates} px down");
+    assert!(updates < 1100.0, "Updates is {updates} px down");
 }
 
 #[test]

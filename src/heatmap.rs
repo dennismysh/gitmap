@@ -95,6 +95,9 @@ pub fn level_for_value(value: u32, max_value: u32) -> u8 {
     }
 }
 
+/// The color of a day without commits
+pub const EMPTY_CELL: [u8; 4] = [128, 128, 128, 38];
+
 const DEFAULT_ACCENT: [u8; 3] = [0x39, 0xd3, 0x53];
 
 /// Parse a hex color string like "#39d353" into [r, g, b].
@@ -122,16 +125,17 @@ pub fn normalize_hex(input: &str) -> Option<String> {
 }
 
 /// Return an RGBA color [r, g, b, a] for a given level (0-4) and base accent color.
-/// Level 0 = dark background, levels 1-4 = increasing intensity of the accent color.
+/// Level 0 = faint gray, levels 1-4 = increasing intensity of the accent color.
+/// Lower levels are see-through, so they fit both light and dark backgrounds.
 /// An invalid accent color falls back to the default green.
 pub fn color_for_level(level: u8, accent_hex: &str) -> [u8; 4] {
     let [r, g, b] = parse_hex(accent_hex).unwrap_or(DEFAULT_ACCENT);
 
     match level {
-        0 => [22, 27, 34, 255],
-        1 => [r / 4, g / 4, b / 4, 255],
-        2 => [r / 2, g / 2, b / 2, 255],
-        3 => [(r as u16 * 3 / 4) as u8, (g as u16 * 3 / 4) as u8, (b as u16 * 3 / 4) as u8, 255],
+        0 => EMPTY_CELL,
+        1 => [r, g, b, 77],
+        2 => [r, g, b, 128],
+        3 => [r, g, b, 184],
         _ => [r, g, b, 255],
     }
 }

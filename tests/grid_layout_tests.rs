@@ -6,7 +6,7 @@ use chrono::{Datelike, Duration, NaiveDate};
 use common::Harness;
 use eframe::egui;
 use gitmap::config::{TimeRange, ViewMode};
-use gitmap::heatmap::{compact_number, grid_dates_ending};
+use gitmap::heatmap::{compact_number, grid_dates_ending, EMPTY_CELL};
 
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 /// Popover width less its margins
@@ -20,7 +20,8 @@ fn show(harness: &mut Harness, range: TimeRange) {
 
 /// The cells of days without commits, whether or not they are scrolled into view.
 fn cells(harness: &mut Harness) -> Vec<egui::Rect> {
-    let empty = egui::Color32::from_rgb(22, 27, 34);
+    let [r, g, b, a] = EMPTY_CELL;
+    let empty = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
     harness
         .frame()
         .shapes
