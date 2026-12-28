@@ -49,6 +49,35 @@ pub fn grid_dates_range(start: NaiveDate, end: NaiveDate) -> Vec<Vec<NaiveDate>>
     weeks
 }
 
+/// The last `weeks` weeks up to and including `end`, one per column.
+/// Every column ends on the same weekday as `end`, so none is partly empty.
+pub fn grid_dates_ending(end: NaiveDate, weeks: i64) -> Vec<Vec<NaiveDate>> {
+    (0..weeks)
+        .rev()
+        .map(|weeks_ago| {
+            (0..7)
+                .rev()
+                .map(|days| end - chrono::Duration::days(weeks_ago * 7 + days))
+                .collect()
+        })
+        .collect()
+}
+
+/// Shorten a number to fit in a cell, such as 950, 1.2k, 72k or 1.4M.
+pub fn compact_number(value: u32) -> String {
+    let (scaled, unit) = match value {
+        0..=999 => return value.to_string(),
+        1_000..=999_999 => (value as f64 / 1_000.0, "k"),
+        _ => (value as f64 / 1_000_000.0, "M"),
+    };
+    // Round down, so 999,999 is 999k and not 1000k
+    if scaled < 10.0 {
+        format!("{:.1}{unit}", (scaled * 10.0).floor() / 10.0)
+    } else {
+        format!("{}{unit}", scaled.floor())
+    }
+}
+
 /// Map a value to a level 0-4 based on the maximum value in the dataset.
 pub fn level_for_value(value: u32, max_value: u32) -> u8 {
     if value == 0 {
