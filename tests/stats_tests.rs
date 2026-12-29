@@ -88,6 +88,15 @@ fn ai_commits_are_counted_apart_from_the_users() {
 }
 
 #[test]
+fn current_streak_ends_today_or_yesterday() {
+    let (_repo, store) = sample();
+    let streak = |today| analyze(&store, None, Period::All, day(today)).unwrap().current_streak;
+    assert_eq!(streak("2026-03-03"), 2);
+    assert_eq!(streak("2026-03-04"), 2);
+    assert_eq!(streak("2026-03-05"), 0);
+}
+
+#[test]
 fn numbers_come_from_the_users_commits() {
     let (_repo, store) = sample();
     let a = all_time(&store);

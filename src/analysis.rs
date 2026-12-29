@@ -409,7 +409,10 @@ fn bucket_of(starts: &[NaiveDate], commit: &CommitRecord) -> usize {
 fn current_streak(days: &BTreeMap<NaiveDate, u32>, today: NaiveDate) -> u32 {
     let yesterday = today - Duration::days(1);
     let last = if days.contains_key(&today) { today } else { yesterday };
-    last.iter_days().rev().take_while(|date| days.contains_key(date)).count() as u32
+    // Not `iter_days().rev()`, which counts back from the end of time in chrono 0.4.46
+    std::iter::successors(Some(last), NaiveDate::pred_opt)
+        .take_while(|date| days.contains_key(date))
+        .count() as u32
 }
 
 fn longest_streak(days: &BTreeMap<NaiveDate, u32>) -> Option<(u32, NaiveDate, NaiveDate)> {
