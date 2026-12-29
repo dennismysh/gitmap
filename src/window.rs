@@ -53,3 +53,36 @@ pub fn make_translucent(window: &impl raw_window_handle::HasWindowHandle) -> boo
 pub fn make_translucent(_window: &impl raw_window_handle::HasWindowHandle) -> bool {
     false
 }
+
+/// Make what egui draws on fit the window again.
+///
+/// The surface should follow the window by itself, but can keep its old size if
+/// the window is resized while hidden outside the screen. macOS then stretches
+/// it, which squeezes the page into a corner. Call this while drawing.
+#[cfg(target_os = "macos")]
+pub fn refresh_surface() {
+    #[allow(deprecated)] // all of OpenGL is, but eframe draws with it
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        if let Some(context) = objc2_app_kit::NSOpenGLContext::currentContext() {
+            context.update(mtm);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn refresh_surface() {}
+
+/// Make the whole window see-through, or visible again. Call this while drawing.
+#[cfg(target_os = "macos")]
+pub fn set_see_through(see_through: bool) {
+    #[allow(deprecated)] // all of OpenGL is, but eframe draws with it
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        let view = objc2_app_kit::NSOpenGLContext::currentContext().and_then(|c| c.view(mtm));
+        if let Some(window) = view.and_then(|view| view.window()) {
+            window.setAlphaValue(if see_through { 0.0 } else { 1.0 });
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_see_through(_see_through: bool) {}

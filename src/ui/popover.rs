@@ -24,6 +24,9 @@ pub const WINDOW_SIZE: egui::Vec2 = egui::vec2(420.0, 340.0);
 /// The stats page has far more to show
 const STATS_SIZE: egui::Vec2 = egui::vec2(780.0, 660.0);
 
+/// How long macOS can take to redraw the window after its size changed
+const FRAMES_TO_SETTLE: u8 = 8;
+
 const CELL_SIZE: f32 = 14.0;
 const CELL_SPACING: f32 = 3.0;
 const LABEL_WIDTH: f32 = 30.0;
@@ -122,6 +125,12 @@ pub struct GitMapApp {
     tray_icon: Option<tray_icon::TrayIcon>,
     /// The system draws the background of the window
     pub window_is_translucent: bool,
+    /// The window's size and scale when last drawn, and whether it was open
+    drawn_window: Option<(egui::Vec2, f32, bool)>,
+    /// In how many more frames to refresh the surface
+    surface_refreshes: u8,
+    /// In how many frames to move the closed window off-screen, if not at once
+    move_away_in: Option<u8>,
     /// Fonts and colors have been set
     styled: bool,
 }
@@ -210,6 +219,9 @@ impl GitMapApp {
             discovery_watcher,
             tray_icon: None,
             window_is_translucent: false,
+            drawn_window: None,
+            surface_refreshes: 0,
+            move_away_in: None,
             styled: false,
         }
     }
@@ -239,6 +251,56 @@ impl GitMapApp {
             self.show_stats = false;
             self.stats_state.on_close();
             self.place_window(ctx);
+        }
+    }
+
+    /// Close the popover, by moving it off-screen.
+    fn hide(&mut self, ctx: &egui::Context) {
+        self.visible = false;
+        self.close_settings();
+        self.save_config();
+        if self.show_stats {
+            // Off-screen, macOS doesn't redraw the window at its smaller size,
+            // so the next time it opened it would look wrong at first
+            self.close_stats(ctx);
+            crate::window::set_see_through(true);
+            self.move_away_in = Some(FRAMES_TO_SETTLE);
+        } else {
+            move_away(ctx);
+        }
+    }
+
+    fn count_down_to_move_away(&mut self, ctx: &egui::Context) {
+        match self.move_away_in {
+            Some(0) => {
+                move_away(ctx);
+                self.cancel_move_away();
+            }
+            Some(frames) => {
+                self.move_away_in = Some(frames - 1);
+                ctx.request_repaint();
+            }
+            None => {}
+        }
+    }
+
+    fn cancel_move_away(&mut self) {
+        if self.move_away_in.take().is_some() {
+            crate::window::set_see_through(false);
+        }
+    }
+
+    /// Refresh the surface for a few frames after the window changed, such as by
+    /// moving to a screen with another scale.
+    fn keep_surface_fitting(&mut self, ctx: &egui::Context) {
+        let window = (ctx.screen_rect().size(), ctx.pixels_per_point(), self.visible);
+        if self.drawn_window.replace(window) != Some(window) {
+            self.surface_refreshes = FRAMES_TO_SETTLE;
+        }
+        if self.surface_refreshes > 0 {
+            self.surface_refreshes -= 1;
+            crate::window::refresh_surface();
+            ctx.request_repaint();
         }
     }
 
@@ -1055,6 +1117,10 @@ fn describe_day(date: chrono::NaiveDate, stats: Option<&DayStats>) -> String {
     }
 }
 
+fn move_away(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(-10000.0, -10000.0)));
+}
+
 /// Name each month above the first week that starts in it. A month that starts
 /// left of `scrolled`, the edge of the visible part, is named at that edge.
 fn draw_month_labels(
@@ -1247,16 +1313,11 @@ impl eframe::App for GitMapApp {
                             self.scan_worker.scan(&repo);
                         }
 
+                        self.cancel_move_away();
                         self.place_window(ctx);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     } else {
-                        // Hide by moving off-screen
-                        self.close_settings();
-                        self.close_stats(ctx);
-                        self.save_config();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
-                            egui::pos2(-10000.0, -10000.0),
-                        ));
+                        self.hide(ctx);
                     }
                 }
                 TrayMessage::Quit => {
@@ -1281,17 +1342,13 @@ impl eframe::App for GitMapApp {
             if lost_at.elapsed() >= std::time::Duration::from_millis(150)
                 && !self.file_picker_active.load(Ordering::Relaxed)
             {
-                self.visible = false;
-                self.close_settings();
-                self.close_stats(ctx);
                 self.focus_lost_at = None;
-                self.save_config();
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
-                    egui::pos2(-10000.0, -10000.0),
-                ));
+                self.hide(ctx);
             }
         }
 
+        self.count_down_to_move_away(ctx);
+        self.keep_surface_fitting(ctx);
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
 
         // Always render content (window lives off-screen when hidden)
