@@ -170,16 +170,6 @@ fn open_stats_page() -> (Repo, Harness) {
     (repo, harness)
 }
 
-fn requested_sizes(output: &egui::FullOutput) -> Vec<egui::Vec2> {
-    let commands = output.viewport_output.values().flat_map(|viewport| &viewport.commands);
-    commands
-        .filter_map(|command| match command {
-            egui::ViewportCommand::InnerSize(size) => Some(*size),
-            _ => None,
-        })
-        .collect()
-}
-
 #[test]
 fn page_shows_every_section_in_both_layouts() {
     let (_repo, mut harness) = open_stats_page();
@@ -211,20 +201,52 @@ fn clicking_a_repo_shows_only_that_one() {
     assert_eq!(harness.app.stats_state.repo, None);
 }
 
+fn commands(output: &egui::FullOutput) -> Vec<egui::ViewportCommand> {
+    let viewports = output.viewport_output.values();
+    viewports.flat_map(|viewport| viewport.commands.clone()).collect()
+}
+
+fn moves_away(commands: &[egui::ViewportCommand]) -> bool {
+    commands.iter().any(|command| {
+        matches!(command, egui::ViewportCommand::OuterPosition(pos) if pos.x < -5_000.0)
+    })
+}
+
 #[test]
-fn window_grows_for_the_page_and_shrinks_after() {
+fn window_shrinks_before_it_moves_off_screen() {
+    let (_repo, mut harness) = open_stats_page();
+    harness.click_tray_icon();
+    let first = commands(&harness.frame());
+    assert!(!harness.app.show_stats);
+    assert!(first.contains(&egui::ViewportCommand::InnerSize(egui::vec2(420.0, 340.0))));
+    // macOS doesn't redraw it off-screen, so it has to stay for a moment
+    assert!(!moves_away(&first));
+    assert!((0..20).any(|_| moves_away(&commands(&harness.frame()))));
+}
+
+#[test]
+fn reopening_at_once_keeps_the_window_on_screen() {
+    let (_repo, mut harness) = open_stats_page();
+    harness.click_tray_icon();
+    harness.frame();
+    harness.click_tray_icon();
+    assert!((0..20).all(|_| !moves_away(&commands(&harness.frame()))));
+}
+
+#[test]
+fn other_pages_close_without_a_wait() {
+    let mut harness = Harness::open();
+    harness.click_tray_icon();
+    assert!(moves_away(&commands(&harness.frame())));
+}
+
+#[test]
+fn stats_page_closes_on_back_and_escape() {
     let (_repo, mut harness) = open_stats_page();
     harness.press(egui::Key::Escape);
     assert!(!harness.app.show_stats);
-
-    harness.width = 420.0;
-    harness.height = 340.0;
     harness.click_text("Stats");
     assert!(harness.app.show_stats);
-
-    // Hiding the popover closes the page too
-    harness.click_tray_icon();
-    let sizes = requested_sizes(&harness.frame());
+    harness.click_text("Back");
     assert!(!harness.app.show_stats);
-    assert_eq!(sizes, [egui::vec2(420.0, 340.0)]);
 }
