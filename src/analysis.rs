@@ -229,7 +229,8 @@ pub fn analyze(
         if !stats.commits.iter().any(|commit| !commit.by_ai) {
             continue;
         }
-        for commit in stats.commits.iter().filter(|c| c.local_time.date() <= today) {
+        let counted = |c: &&CommitRecord| !c.for_others && c.local_time.date() <= today;
+        for commit in stats.commits.iter().filter(counted) {
             let list = if commit.by_ai { &mut by_ai } else { &mut own };
             list.push((path, commit));
         }

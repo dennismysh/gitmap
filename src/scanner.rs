@@ -1,5 +1,5 @@
 use chrono::{NaiveDate, NaiveDateTime};
-use git2::{BranchType, Commit, Oid, Patch, Repository};
+use git2::{BranchType, Commit, Oid, Patch, Repository, Sort};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -82,6 +82,8 @@ pub struct CommitRecord {
     pub subject: String,
     /// The author is an AI, so this is not one of the user's own commits
     pub by_ai: bool,
+    /// An AI made this for someone else, see `mark_others_ai_commits`
+    pub for_others: bool,
     /// AI tools that made the commit or helped
     pub ai: Vec<AiMark>,
 }
@@ -171,12 +173,13 @@ pub fn update_repo(
     let previous = previous.filter(|p| p.attributes == attributes);
 
     // An old tip may have been garbage collected; fall back to a full scan.
-    let Scan { days, commits } = match previous
+    let Scan { days, mut commits } = match previous
         .and_then(|p| apply_tip_changes(&repo, identity, p, &tips).ok())
     {
         Some(scan) => scan,
         None => collect_stats(&repo, identity, &tips, &[])?,
     };
+    mark_others_ai_commits(&repo, identity, &tips, &mut commits)?;
 
     Ok(Some(RepoStats {
         tips: tip_ids,
@@ -219,6 +222,65 @@ fn apply_tip_changes(
     commits.retain(|commit| !removed.contains(&commit.id));
     commits.extend(added.commits);
     Ok(Scan { days, commits })
+}
+
+/// Tell the AI commits made for the user from those made for other people, such
+/// as the ones a fork brings along from the original project.
+///
+/// Git doesn't say whom an AI worked for, so this goes by who committed next on
+/// top of its work. If nobody has yet, it counts as the user's.
+fn mark_others_ai_commits(
+    repo: &Repository,
+    identity: &GitIdentity,
+    tips: &[Oid],
+    commits: &mut [CommitRecord],
+) -> Result<(), git2::Error> {
+    let mut unseen: HashMap<Oid, &mut CommitRecord> = commits
+        .iter_mut()
+        .filter(|commit| commit.by_ai)
+        .map(|commit| (commit.id, commit))
+        .collect();
+    if unseen.is_empty() {
+        return Ok(());
+    }
+
+    let mut revwalk = repo.revwalk()?;
+    // Every commit comes after all those on top of it
+    revwalk.set_sorting(Sort::TOPOLOGICAL)?;
+    for tip in tips {
+        revwalk.push(*tip)?;
+    }
+
+    // Whether the user was next, for commits the walk has yet to reach
+    let mut user_was_next: HashMap<Oid, bool> = HashMap::new();
+    for oid in revwalk {
+        let oid = oid?;
+        let commit = repo.find_commit(oid)?;
+        let mut is_users = user_was_next.remove(&oid);
+        if let Some(record) = unseen.remove(&oid) {
+            record.for_others = is_users == Some(false);
+            if unseen.is_empty() {
+                break;
+            }
+        } else {
+            let author = commit.author();
+            let (name, email) = (author.name().unwrap_or(""), author.email().unwrap_or(""));
+            if identity.matches(name, email) {
+                is_users = Some(true);
+            } else if commit.parent_count() < 2 && !name.ends_with("[bot]") {
+                // Someone else's merge doesn't count: it can be the user's own,
+                // made on GitHub under another name
+                is_users = Some(false);
+            }
+        }
+        if let Some(is_users) = is_users {
+            for parent in commit.parent_ids() {
+                // With several commits on top, one by the user is enough
+                *user_was_next.entry(parent).or_default() |= is_users;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Scan a git repository's full history and return daily commit stats.
@@ -306,6 +368,7 @@ fn collect_stats(
             languages,
             subject: message.trim_start().lines().next().unwrap_or("").trim_end().to_string(),
             by_ai,
+            for_others: false,
             ai: ai::marks(author_name, author_email, &message),
         });
         if is_own {
