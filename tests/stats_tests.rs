@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 const ME: &str = "Test User <test@example.com>";
 const CLAUDE: &str = "Claude <noreply@anthropic.com>";
+const COPILOT: &str = "Copilot <198982749+Copilot@users.noreply.github.com>";
+const SOMEONE: &str = "Someone <else@example.com>";
 
 struct Repo(tempfile::TempDir);
 
@@ -60,8 +62,8 @@ fn sample() -> (Repo, CommitStore) {
         30,
         "fix(c): repair c\n\nCo-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>",
     );
+    repo.commit(SOMEONE, "2026-03-05T12:00:00Z", "e.rs", 9, "Add e");
     repo.commit(CLAUDE, "2026-03-05T12:00:00Z", "d.rs", 7, "Add d");
-    repo.commit("Someone <else@example.com>", "2026-03-05T12:00:00Z", "e.rs", 9, "Add e");
     let mut store = CommitStore::new();
     repo.scan_into(&mut store);
     (repo, store)
@@ -85,6 +87,53 @@ fn ai_commits_are_counted_apart_from_the_users() {
     assert_eq!(claude.total.insertions, 37);
     let models: Vec<_> = claude.models.iter().map(|(model, _)| model.as_deref()).collect();
     assert_eq!(models, [Some("Opus 4.6"), None]);
+}
+
+#[test]
+fn ai_commits_from_the_original_of_a_fork_are_left_out() {
+    let date = "2026-03-05T12:00:00Z";
+    let made = |store: &CommitStore| -> Vec<_> {
+        all_time(store).ai_tools.iter().map(|tool| (tool.name, tool.total.made)).collect()
+    };
+    let repo = Repo::new();
+    repo.commit(COPILOT, date, "a.rs", 1, "Add a");
+    repo.commit("dependabot[bot] <bot@example.com>", date, "b.rs", 1, "Bump b");
+    repo.commit(SOMEONE, date, "c.rs", 1, "Add c");
+    common::git(repo.path(), &["branch", "original"]);
+
+    // The fork: work by Claude that the user merges, then more on top
+    common::git(repo.path(), &["checkout", "-b", "claude"]);
+    repo.commit(CLAUDE, date, "d.rs", 1, "Add d");
+    common::git(repo.path(), &["checkout", "-b", "fork", "original"]);
+    common::git(repo.path(), &["merge", "--no-ff", "-m", "Merge claude", "claude"]);
+    repo.commit(CLAUDE, date, "e.rs", 1, "Add e");
+    let mut store = CommitStore::new();
+    repo.scan_into(&mut store);
+    assert_eq!(made(&store), [("Claude", 2)]);
+
+    // Later work on the original comes in with a merge
+    common::git(repo.path(), &["checkout", "original"]);
+    repo.commit(COPILOT, date, "f.rs", 1, "Add f");
+    repo.commit(SOMEONE, date, "g.rs", 1, "Add g");
+    common::git(repo.path(), &["checkout", "fork"]);
+    common::git(repo.path(), &["merge", "-m", "Merge original", "original"]);
+    repo.scan_into(&mut store);
+    assert_eq!(made(&store), [("Claude", 2)]);
+}
+
+#[test]
+fn a_merge_under_another_name_does_not_make_ai_commits_someone_elses() {
+    let date = "2026-03-05T12:00:00Z";
+    let repo = Repo::new();
+    repo.commit(ME, date, "a.rs", 1, "Add a");
+    common::git(repo.path(), &["checkout", "-b", "claude"]);
+    repo.commit(CLAUDE, date, "b.rs", 1, "Add b");
+    common::git(repo.path(), &["checkout", "-"]);
+    common::git(repo.path(), &["merge", "--no-ff", "-m", "Merge pull request #1", "claude"]);
+    common::git(repo.path(), &["commit", "--amend", "--no-edit", "--author", SOMEONE]);
+    let mut store = CommitStore::new();
+    repo.scan_into(&mut store);
+    assert_eq!(all_time(&store).by_ai, 1);
 }
 
 #[test]
