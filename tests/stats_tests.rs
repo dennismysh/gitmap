@@ -62,8 +62,8 @@ fn sample() -> (Repo, CommitStore) {
         30,
         "fix(c): repair c\n\nCo-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>",
     );
-    repo.commit(SOMEONE, "2026-03-05T12:00:00Z", "e.rs", 9, "Add e");
     repo.commit(CLAUDE, "2026-03-05T12:00:00Z", "d.rs", 7, "Add d");
+    repo.commit(SOMEONE, "2026-03-05T12:00:00Z", "e.rs", 9, "Add e");
     let mut store = CommitStore::new();
     repo.scan_into(&mut store);
     (repo, store)
@@ -119,6 +119,48 @@ fn ai_commits_from_the_original_of_a_fork_are_left_out() {
     common::git(repo.path(), &["merge", "-m", "Merge original", "original"]);
     repo.scan_into(&mut store);
     assert_eq!(made(&store), [("Claude", 2)]);
+}
+
+#[test]
+fn a_named_person_decides_whose_an_ai_commit_is() {
+    let date = "2026-03-05T12:00:00Z";
+    let repo = Repo::new();
+    let by = |person: &str| format!("Work\n\nCo-authored-by: {person}");
+    repo.commit(COPILOT, date, "a.rs", 1, &by("test user <1+Test-User@users.noreply.github.com>"));
+    repo.commit(COPILOT, date, "b.rs", 1, &by(ME));
+    repo.commit(COPILOT, date, "c.rs", 1, "Before the user's first commit");
+    repo.commit(COPILOT, date, "d.rs", 1, &by(CLAUDE));
+    repo.commit(SOMEONE, date, "e.rs", 1, "Add e");
+    repo.commit(ME, date, "f.rs", 1, "Add f");
+    repo.commit(COPILOT, date, "g.rs", 1, &by(SOMEONE));
+    let mut store = CommitStore::new();
+    repo.scan_into(&mut store);
+    // Only the one that names the user
+    assert_eq!(all_time(&store).by_ai, 1);
+
+    // GitHub names the account
+    common::git(repo.path(), &["config", "user.name", "Test-User"]);
+    common::git(repo.path(), &["config", "user.email", "other@example.com"]);
+    repo.commit("Test-User <other@example.com>", date, "h.rs", 1, "Add h");
+    repo.scan_into(&mut store);
+    assert_eq!(all_time(&store).by_ai, 1);
+}
+
+#[test]
+fn a_teammates_next_commit_does_not_hide_the_users_ai_commits() {
+    let date = "2026-03-05T12:00:00Z";
+    let repo = Repo::new();
+    repo.commit(CLAUDE, date, "a.rs", 1, "Someone's, before the user joined");
+    repo.commit(SOMEONE, date, "b.rs", 1, "Add b");
+    repo.commit(ME, date, "c.rs", 1, "Add c");
+    repo.commit(SOMEONE, date, "d.rs", 1, "Add d");
+    repo.commit(CLAUDE, date, "e.rs", 1, "Add e");
+    let mut store = CommitStore::new();
+    repo.scan_into(&mut store);
+    assert_eq!(all_time(&store).by_ai, 1);
+    repo.commit(SOMEONE, date, "f.rs", 1, "Add f");
+    repo.scan_into(&mut store);
+    assert_eq!(all_time(&store).by_ai, 1);
 }
 
 #[test]

@@ -69,7 +69,7 @@ Open GitMap and click its icon in the menu bar. Then go to **Settings** and add 
   vendor/my-own-code/** -linguist-generated
   ```
 
-- **AI:** recognized by the authors, co-authors and footers that tools leave in commits. Commits an AI authored are shown on the stats page but aren't in your totals or the grid. Those where someone else committed next, such as the original project's in a fork, are left out. AI help that left no mark in git can't be seen.
+- **AI:** recognized by the authors, co-authors and footers that tools leave in commits. Commits an AI authored are shown on the stats page but aren't in your totals or the grid. Those made for someone else, such as the original project's in a fork, are left out: ones that name another person as co-author, or that someone else committed on top of and that don't build on a commit of yours. AI help that left no mark in git can't be seen.
 
 ## Building from Source
 

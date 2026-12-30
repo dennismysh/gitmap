@@ -114,14 +114,30 @@ pub fn marks(author_name: &str, author_email: &str, message: &str) -> Vec<AiMark
     unique
 }
 
-fn mark_in_line(line: &str) -> Option<AiMark> {
+/// The people a message names as co-authors, without AIs and bots.
+pub fn human_co_authors(message: &str) -> impl Iterator<Item = (&str, &str)> {
+    message
+        .lines()
+        .filter_map(co_author)
+        .filter(|(name, email)| !name.ends_with("[bot]") && identify(name, email).is_none())
+}
+
+/// The name and email in a "Co-authored-by: Name <email>" line.
+fn co_author(line: &str) -> Option<(&str, &str)> {
     const CO_AUTHOR: &str = "co-authored-by:";
     let line = line.trim();
-    if line.get(..CO_AUTHOR.len()).is_some_and(|start| start.eq_ignore_ascii_case(CO_AUTHOR)) {
-        let (name, email) = line[CO_AUTHOR.len()..].rsplit_once('<')?;
-        return identify(name.trim(), email.trim_end_matches('>').trim());
+    if !line.get(..CO_AUTHOR.len())?.eq_ignore_ascii_case(CO_AUTHOR) {
+        return None;
     }
-    let text = line.trim_start_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
+    let (name, email) = line[CO_AUTHOR.len()..].rsplit_once('<')?;
+    Some((name.trim(), email.trim_end_matches('>').trim()))
+}
+
+fn mark_in_line(line: &str) -> Option<AiMark> {
+    if let Some((name, email)) = co_author(line) {
+        return identify(name, email);
+    }
+    let text = line.trim().trim_start_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
     FOOTERS
         .iter()
         .find(|(footer, _)| text.starts_with(footer))
