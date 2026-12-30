@@ -111,6 +111,20 @@ impl GitIdentity {
         (!self.name.is_empty() && self.name == name)
             || (!self.email.is_empty() && self.email == email)
     }
+
+    /// Like `matches`, for the co-authors GitHub adds: it can name the account
+    /// where the author has a full name.
+    fn matches_co_author(&self, name: &str, email: &str) -> bool {
+        let account = |email: &str| -> Option<String> {
+            let local = email.strip_suffix("@users.noreply.github.com")?;
+            let account = local.split_once('+').map_or(local, |(_, account)| account);
+            Some(account.to_ascii_lowercase())
+        };
+        self.matches(name, email)
+            || account(email).is_some_and(|theirs| {
+                theirs == self.name.to_ascii_lowercase() || account(&self.email) == Some(theirs)
+            })
+    }
 }
 
 /// Detect the git user.name and user.email configured for a repo.
@@ -227,22 +241,20 @@ fn apply_tip_changes(
 /// Tell the AI commits made for the user from those made for other people, such
 /// as the ones a fork brings along from the original project.
 ///
-/// Git doesn't say whom an AI worked for, so this goes by who committed next on
-/// top of its work. If nobody has yet, it counts as the user's.
+/// If a commit names people as co-authors, they decide. Otherwise it is the
+/// user's if it builds on a commit of theirs, or if nobody else was the next to
+/// commit on top of it.
 fn mark_others_ai_commits(
     repo: &Repository,
     identity: &GitIdentity,
     tips: &[Oid],
     commits: &mut [CommitRecord],
 ) -> Result<(), git2::Error> {
-    let mut unseen: HashMap<Oid, &mut CommitRecord> = commits
-        .iter_mut()
-        .filter(|commit| commit.by_ai)
-        .map(|commit| (commit.id, commit))
-        .collect();
-    if unseen.is_empty() {
+    if !commits.iter().any(|commit| commit.by_ai) {
         return Ok(());
     }
+    let mut unseen: HashMap<Oid, &mut CommitRecord> =
+        commits.iter_mut().map(|commit| (commit.id, commit)).collect();
 
     let mut revwalk = repo.revwalk()?;
     // Every commit comes after all those on top of it
@@ -253,31 +265,63 @@ fn mark_others_ai_commits(
 
     // Whether the user was next, for commits the walk has yet to reach
     let mut user_was_next: HashMap<Oid, bool> = HashMap::new();
+    let mut walked: Vec<(Oid, Vec<Oid>)> = Vec::new();
+    let mut users: HashSet<Oid> = HashSet::new();
+    let mut undecided: Vec<&mut CommitRecord> = Vec::new();
     for oid in revwalk {
+        // Commits below the last of these can't build on the user's work
+        if unseen.is_empty() {
+            break;
+        }
         let oid = oid?;
         let commit = repo.find_commit(oid)?;
         let mut is_users = user_was_next.remove(&oid);
-        if let Some(record) = unseen.remove(&oid) {
-            record.for_others = is_users == Some(false);
-            if unseen.is_empty() {
-                break;
+        match unseen.remove(&oid) {
+            Some(record) if record.by_ai => {
+                let message = String::from_utf8_lossy(commit.message_bytes());
+                let mut people = ai::human_co_authors(&message).peekable();
+                if people.peek().is_some() {
+                    record.for_others =
+                        !people.any(|(name, email)| identity.matches_co_author(name, email));
+                } else {
+                    record.for_others = is_users == Some(false);
+                    if record.for_others {
+                        undecided.push(record);
+                    }
+                }
             }
-        } else {
-            let author = commit.author();
-            let (name, email) = (author.name().unwrap_or(""), author.email().unwrap_or(""));
-            if identity.matches(name, email) {
+            Some(_) => {
+                users.insert(oid);
                 is_users = Some(true);
-            } else if commit.parent_count() < 2 && !name.ends_with("[bot]") {
-                // Someone else's merge doesn't count: it can be the user's own,
-                // made on GitHub under another name
+            }
+            // Someone else's merge doesn't count: it can be the user's own, made
+            // on GitHub under another name
+            None if commit.parent_count() < 2
+                && !commit.author().name().unwrap_or("").ends_with("[bot]") =>
+            {
                 is_users = Some(false);
             }
+            None => {}
         }
+        let parents: Vec<Oid> = commit.parent_ids().collect();
         if let Some(is_users) = is_users {
-            for parent in commit.parent_ids() {
+            for parent in &parents {
                 // With several commits on top, one by the user is enough
-                *user_was_next.entry(parent).or_default() |= is_users;
+                *user_was_next.entry(*parent).or_default() |= is_users;
             }
+        }
+        walked.push((oid, parents));
+    }
+
+    if !undecided.is_empty() {
+        let mut builds_on_users = users;
+        for (oid, parents) in walked.iter().rev() {
+            if parents.iter().any(|parent| builds_on_users.contains(parent)) {
+                builds_on_users.insert(*oid);
+            }
+        }
+        for commit in undecided {
+            commit.for_others = !builds_on_users.contains(&commit.id);
         }
     }
     Ok(())
